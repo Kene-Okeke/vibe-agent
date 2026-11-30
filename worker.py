@@ -64,6 +64,59 @@ def set_step(worker_id: str, job_id: int, step: str) -> None:
         print(worker_id, "could not set step for job", job_id, "->", status)
 
 
+class Progress:
+    """Live progress for the Deployment page: the current stage and the build output, line by line.
+    Lines are buffered and sent at most about once a second, plus whenever the stage changes.
+    Best-effort: a failed report never fails the build."""
+
+    def __init__(self, deployment_id: int, env: dict[str, str]):
+        self.path = "/internal/deployments/" + str(deployment_id) + "/progress"
+        self.env = env
+        self.stage = None
+        self.buffer = []
+        self.last_sent = 0.0
+
+    def set_stage(self, stage: str) -> None:
+        # stage keys are shared with the frontend: queued, source, build, start, ready
+        if stage == self.stage:
+            return
+        self.flush()
+        self.stage = stage
+        self.send({"stage": stage, "lines": []})
+
+    def log(self, text: str, level: str | None = None) -> None:
+        if not text.strip():
+            return                      # docker prints blank lines between steps
+        if level is None:
+            level = line_level(text)
+        self.buffer.append({"stage": self.stage, "level": level, "text": redact(text, self.env)})
+        if len(self.buffer) >= 400 or time.time() - self.last_sent > 1:
+            self.flush()
+
+    def flush(self) -> None:
+        if self.buffer:
+            lines, self.buffer = self.buffer, []
+            self.send({"lines": lines})
+
+    def send(self, body: dict) -> None:
+        self.last_sent = time.time()
+        try:
+            status, _ = post(self.path, body)
+            if status != 204:
+                print("   progress report refused:", status)
+        except Exception as error:
+            print("   progress report failed:", error)
+
+
+def line_level(text: str) -> str:
+    lowered = text.lower()
+    if "warn" in lowered:               # "WARNING: ... SSLError" is a warning, not an error
+        return "warn"
+    if "error" in lowered or "failed" in lowered:
+        return "error"
+    return "info"
+
+
 # plain-words reasons the user sees when a build fails. None = the API shows its general message
 UNSUPPORTED_REASON = "We can't deploy this kind of project yet. We support React, Vite, static sites, Node, FastAPI and Flask."
 NO_APP_REASON = "We couldn't find an app in this ZIP. Make sure it contains your project files, like package.json or index.html."
@@ -209,7 +262,7 @@ def last_line(text: str) -> str:
     return lines[-1]
 
 
-def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, str], step) -> dict:
+def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, str], step, progress: Progress) -> dict:
     plan = generate(manifest)
     if plan["error"] is not None:
         print("   no Dockerfile:", plan["error"])
@@ -227,7 +280,9 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
     dockerfile = add_build_args(plan["dockerfile"], list(browser_env.keys()))
 
     step("Building your app")
-    result = build(unpacked, manifest, dockerfile, plan["dockerignore"], tag, build_args)
+    progress.set_stage("build")
+    progress.log("Building " + (manifest.folder or "your app"))
+    result = build(unpacked, manifest, dockerfile, plan["dockerignore"], tag, build_args, on_line=progress.log)
     port = plan["port"]
     if not result["ok"]:
         print("   build failed:", last_line(result["logs"]))
@@ -235,6 +290,8 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
             return {"folder": manifest.folder, "success": False, "url": None, "logs": result["logs"], "reason": plain_reason(result["logs"])}
 
         step("Fixing a problem with your app")
+        progress.log("The build failed. Trying an automatic fix.", "warn")
+        progress.flush()
         try:
             fixed = fix_and_rebuild(
                 find_build_folder(unpacked, manifest), plan["plan"], manifest.files, tag, approve_code_fix,
@@ -249,10 +306,13 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
             logs = result["logs"] + "\n== auto-fix ==\n" + fixed["reason"] + "\n" + fixed.get("log", "")
             return {"folder": manifest.folder, "success": False, "url": None, "logs": logs, "reason": plain_reason(result["logs"])}
         print("   auto-fix worked after", fixed["attempts"], "attempt(s)")
+        progress.log("Automatic fix worked.", "success")
         port = fixed["plan"].port
         result = {"ok": True, "logs": result["logs"] + "\n== auto-fix worked after " + str(fixed["attempts"]) + " attempt(s) ==\n"}
 
     step("Starting your app")
+    progress.set_stage("start")
+    progress.log("Starting " + (manifest.folder or "your app"))
     run_result = run(tag, port, runtime_env)
     if not run_result["ok"]:
         print("   run failed:", first_line(run_result["logs"]))
@@ -270,6 +330,16 @@ def deploy_job(job: dict, worker_id: str) -> dict:
     def step(text: str) -> None:
         set_step(worker_id, job["job_id"], text)
 
+    progress = Progress(job["deployment_id"], env)
+    try:
+        return deploy_all_apps(job, path, env, step, progress)
+    finally:
+        progress.flush()     # every line reaches the API before finish is called
+
+
+def deploy_all_apps(job: dict, path: str, env: dict[str, str], step, progress: Progress) -> dict:
+    progress.set_stage("source")
+    progress.log("Reading your ZIP")
     try:
         manifests = inspect(path)
     except ValueError as error:
@@ -279,9 +349,13 @@ def deploy_job(job: dict, worker_id: str) -> dict:
             reason = TOO_MANY_FILES_REASON
         elif "too big" in str(error):
             reason = TOO_BIG_REASON
+        progress.log(reason, "error")
         return {"success": False, "url": None, "logs": "inspect failed: " + str(error), "reason": reason, "services": []}
     if not manifests:
+        progress.log(NO_APP_REASON, "error")
         return {"success": False, "url": None, "logs": "inspect found no apps", "reason": NO_APP_REASON, "services": []}
+    for manifest in manifests:
+        progress.log("Found " + (manifest.folder or "an app") + " (" + str(manifest.app_type) + ")")
 
     services = []
     unpacked = unpack_upload(path)
@@ -289,7 +363,12 @@ def deploy_job(job: dict, worker_id: str) -> dict:
         for number, manifest in enumerate(manifests, start=1):
             print("   app", number, "of", len(manifests), ":", manifest.folder, manifest.app_type)
             tag = "deployment-" + str(job["deployment_id"]) + "-" + str(number)
-            services.append(deploy_one_app(unpacked, manifest, tag, env, step))
+            service = deploy_one_app(unpacked, manifest, tag, env, step, progress)
+            if service["success"]:
+                progress.log((manifest.folder or "Your app") + " is running at " + service["url"], "success")
+            else:
+                progress.log(service.get("reason") or "This app could not be deployed.", "error")
+            services.append(service)
     finally:
         shutil.rmtree(unpacked)
 

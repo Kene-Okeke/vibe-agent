@@ -3,6 +3,7 @@ import subprocess
 import tempfile
 import zipfile
 import time
+import threading
 import os
 from vibe_agent.manifest import Manifest
 from vibe_agent.inspector.inspector import is_never_needed
@@ -32,8 +33,10 @@ def write_build_files( build_folder: str, dockerfile: str,dockerignore:str) -> N
         file.write(dockerignore) 
 
 
-def build_image(build_folder: str, tag: str, build_args: dict[str, str], timeout_seconds: int ) -> dict: 
+def build_image(build_folder: str, tag: str, build_args: dict[str, str], timeout_seconds: int, on_line=None ) -> dict: 
     command = ["docker", "build", "--progress=plain", "-t", tag] + build_arg_flags(build_args) + ["."]
+    if on_line is not None:
+        return build_image_streaming(command, build_folder, timeout_seconds, on_line)
     
 
     try:
@@ -48,12 +51,41 @@ def build_image(build_folder: str, tag: str, build_args: dict[str, str], timeout
     return {"ok":True, "logs":logs}
 
 
+def build_image_streaming(command: list[str], build_folder: str, timeout_seconds: int, on_line) -> dict:
+    # same as build_image, but hands each output line to on_line as docker prints it (live progress)
+    process = subprocess.Popen(command, cwd=build_folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    timed_out = threading.Event()
+
+    def stop():
+        timed_out.set()
+        process.kill()
+
+    timer = threading.Timer(timeout_seconds, stop)
+    timer.start()
+    lines = []
+    try:
+        for line in process.stdout:
+            line = line.rstrip("\n")
+            lines.append(line)
+            on_line(line)
+        process.wait()
+    finally:
+        timer.cancel()
+
+    logs = "\n".join(lines)
+    if timed_out.is_set():
+        return {"ok": False, "logs": logs + "\nBuild took longer than " + str(timeout_seconds) + " seconds"}
+    if process.returncode != 0:
+        return {"ok": False, "logs": logs}
+    return {"ok": True, "logs": logs}
+
+
 BUILD_TIMEOUT_SECONDS = 600
-def build(unpacked: str, manifest: Manifest, dockerfile: str, dockerignore:str, tag: str ,build_args: dict[str, str], timeout_seconds: int = BUILD_TIMEOUT_SECONDS ) -> dict:
+def build(unpacked: str, manifest: Manifest, dockerfile: str, dockerignore:str, tag: str ,build_args: dict[str, str], timeout_seconds: int = BUILD_TIMEOUT_SECONDS, on_line=None ) -> dict:
     
     build_folder = find_build_folder(unpacked,manifest)
     write_build_files(build_folder,dockerfile, dockerignore)
-    result = build_image(build_folder,tag,build_args,timeout_seconds)
+    result = build_image(build_folder,tag,build_args,timeout_seconds, on_line)
     return result
 
 

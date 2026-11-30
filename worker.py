@@ -68,6 +68,8 @@ def set_step(worker_id: str, job_id: int, step: str) -> None:
 UNSUPPORTED_REASON = "We can't deploy this kind of project yet. We support React, Vite, static sites, Node, FastAPI and Flask."
 NO_APP_REASON = "We couldn't find an app in this ZIP. Make sure it contains your project files, like package.json or index.html."
 CRASHED_REASON = "Your app started but stopped right away. Check that it runs on your computer first."
+TOO_MANY_FILES_REASON = "Your ZIP has more than 2000 files. Zip only your project's own files and try again."
+TOO_BIG_REASON = "Your ZIP is over 200 MB when unzipped. Remove large files like videos or datasets and try again."
 
 # auto-fix: when a build fails, Kene's fix loop asks the LLM what went wrong and rebuilds (up to 3 times).
 # AUTO_FIX=off turns it off. It also needs GEMINI_API_KEY in .env.
@@ -272,7 +274,12 @@ def deploy_job(job: dict, worker_id: str) -> dict:
         manifests = inspect(path)
     except ValueError as error:
         print("   inspect failed:", error)
-        return {"success": False, "url": None, "logs": "inspect failed: " + str(error), "reason": NO_APP_REASON, "services": []}
+        reason = NO_APP_REASON
+        if "too many files" in str(error):
+            reason = TOO_MANY_FILES_REASON
+        elif "too big" in str(error):
+            reason = TOO_BIG_REASON
+        return {"success": False, "url": None, "logs": "inspect failed: " + str(error), "reason": reason, "services": []}
     if not manifests:
         return {"success": False, "url": None, "logs": "inspect found no apps", "reason": NO_APP_REASON, "services": []}
 

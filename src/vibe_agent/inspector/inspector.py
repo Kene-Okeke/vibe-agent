@@ -7,8 +7,19 @@ MAX_TOTAL_SIZE=200 * 1024 * 1024 #200MB
 
 FOLDERS_TO_SKIP =[
     "__MACOSX", "node_modules", ".git", ".venv", "venv",
-         "dist", "build", ".next", "out", "__pycache__," "vendor"
+         "dist", "build", ".next", "out", "__pycache__", "vendor"
 ]
+
+# folders a build never needs: they are not counted toward MAX_FILES / MAX_TOTAL_SIZE,
+# and unpack_upload never extracts them (people often zip node_modules or .git by mistake)
+NEVER_NEEDED = ["__MACOSX", "node_modules", ".git", ".venv", "venv", "__pycache__"]
+
+
+def is_never_needed(name: str) -> bool:
+    for piece in name.split("/"):
+        if piece in NEVER_NEEDED:
+            return True
+    return False
 
 def is_junk_folder(name: str ) -> bool:
 
@@ -30,7 +41,10 @@ MARKERS = {
 def list_zip_files( path: str ):
     with zipfile.ZipFile(path) as zip_file:
 
-        files_in_zipfile = zip_file.infolist()
+        files_in_zipfile = []
+        for file in zip_file.infolist():
+            if not file.is_dir() and not is_never_needed(file.filename):
+                files_in_zipfile.append(file)
         if len(files_in_zipfile) > MAX_FILES:
             raise ValueError("ZIP has too many files")
 

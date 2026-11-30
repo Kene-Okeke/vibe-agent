@@ -5,6 +5,7 @@ import zipfile
 import time
 import os
 from vibe_agent.manifest import Manifest
+from vibe_agent.inspector.inspector import is_never_needed
 
 
 # --------------build----------------------------------------------------------
@@ -12,7 +13,9 @@ from vibe_agent.manifest import Manifest
 def unpack_upload( path: str ) -> str:
     temporary_folder = tempfile.mkdtemp(prefix="vibe-build-")
     with zipfile.ZipFile(path)as zip_file:
-        zip_file.extractall(temporary_folder)
+        # skip node_modules, .git and the like: the build never uses them
+        names = [name for name in zip_file.namelist() if not is_never_needed(name)]
+        zip_file.extractall(temporary_folder, members=names)
     return temporary_folder
 
 def find_build_folder( temporary_folder:  str, manifest: Manifest ) -> str:

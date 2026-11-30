@@ -19,7 +19,7 @@ class Manifest(BaseModel):
     shared_packages: list[str] = []
 
     # hints (inferred by the inspector; None = not sure, planner verifies)
-    app_type: Literal["node", "python", "static"] | None = None
+    app_type: Literal["node", "python", "static", "php"] | None = None
     role: Literal["frontend", "backend", "fullstack"] | None = None
     start_command: str | None = None
 

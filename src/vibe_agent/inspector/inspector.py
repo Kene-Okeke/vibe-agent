@@ -36,6 +36,7 @@ MARKERS = {
     "requirements.txt": "python",
     "pyproject.toml": "python",
     "index.html": "static",
+    "composer.json": "php",
 }
 
 def list_zip_files( path: str ):
@@ -72,6 +73,9 @@ def list_zip_files( path: str ):
 
 
 def choose_app_type(app_types : list[str]):
+    # PHP first: Laravel apps also have a package.json, but only to build their CSS and JS
+    if "php" in app_types:
+        return "php"
     if "node" in app_types and "python" in app_types:
         return None
     elif "node" in app_types:
@@ -188,6 +192,7 @@ def find_one_workspace_root( app: dict, roots: list[str] ) -> str | None:
 
 NODE_LOCK_FILES = ["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "bun.lock"]
 PYTHON_LOCK_FILES = ["poetry.lock", "uv.lock"]
+PHP_LOCK_FILES = ["composer.lock"]
 def find_lockfile( app: dict, names: list[str])  -> str | None:
     #  set up from the app's type
     if app["app_type"] == "node":
@@ -195,6 +200,9 @@ def find_lockfile( app: dict, names: list[str])  -> str | None:
                   
     elif app["app_type"] == "python":
         lock_files = PYTHON_LOCK_FILES
+
+    elif app["app_type"] == "php":
+        lock_files = PHP_LOCK_FILES
                  
     elif app["app_type"] == "static":
         return None
@@ -325,9 +333,10 @@ def find_app_files(app: dict, names: list[str] ) -> list[str]:
 
     return files
 
-EVIDENCE_FILES = ["package.json", "requirements.txt", "pyproject.toml", "index.html", ".nvmrc", ".python-version"]
+EVIDENCE_FILES = ["package.json", "requirements.txt", "pyproject.toml", "index.html", ".nvmrc", ".python-version",
+                  "composer.json", "artisan"]       # artisan = Laravel's command file
 def is_marker(file: str) -> bool:
-    if file in EVIDENCE_FILES or  file in NODE_LOCK_FILES or  file in PYTHON_LOCK_FILES:
+    if file in EVIDENCE_FILES or  file in NODE_LOCK_FILES or  file in PYTHON_LOCK_FILES or file in PHP_LOCK_FILES:
         return True
     if file.startswith("vite.config.") or file.startswith("next.config."):
         return True
@@ -345,7 +354,7 @@ def find_markers(files: list[str] ) -> list[str]:
     return markers
 
 
-FILES_TO_READ = ["package.json", "requirements.txt", "pyproject.toml", ".nvmrc", ".python-version"]
+FILES_TO_READ = ["package.json", "requirements.txt", "pyproject.toml", ".nvmrc", ".python-version", "composer.json"]
 MAX_MARKER_BYTES = 64 * 1024
 
 def should_read(file: str ) -> bool:

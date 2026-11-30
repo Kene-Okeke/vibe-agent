@@ -92,6 +92,67 @@ EXPOSE {plan.port}
 CMD {cmd}
 """
 
+def render_laravel(plan: BuildPlan) -> str:
+    # Laravel on FrankenPHP: PHP + web server in one image, no nginx needed.
+    # stage 1 installs PHP packages, stage 2 builds CSS/JS (only if there's a package.json),
+    # stage 3 is the image that actually runs.
+
+    # stage 1: composer packages
+    # --no-scripts: artisan can't run yet (no app code in this stage)
+    # --ignore-platform-reqs: this composer image doesn't have every PHP extension; stage 3 does
+    vendor_stage = f"""FROM composer:2 AS vendor
+WORKDIR /app
+COPY composer.json composer.lock* ./
+RUN {plan.install_command} --no-scripts --no-interaction --ignore-platform-reqs
+"""
+
+    # stage 2: front-end assets (Vite writes them to public/build)
+    # it gets vendor/ too, because some Laravel packages ship CSS that Vite imports
+    assets_stage = ""
+    copy_assets_line = ""
+    if plan.build_command:
+        assets_stage = f"""
+FROM node:22-alpine AS assets
+WORKDIR /app
+COPY . .
+COPY --from=vendor /app/vendor ./vendor
+RUN {plan.build_command}
+"""
+        copy_assets_line = "COPY --from=assets /app/public/build ./public/build\n"
+
+    # the start command chains two commands with &&, so it needs a shell to run
+    cmd = json.dumps(["sh", "-c", plan.start_command])
+
+    # stage 3: the running app
+    run_stage = f"""
+FROM dunglas/frankenphp:1-php{plan.runtime_version}
+WORKDIR /app
+
+# PHP extensions most Laravel apps need (MySQL + Postgres drivers included)
+RUN install-php-extensions pdo_mysql pdo_pgsql mbstring bcmath intl zip gd exif pcntl opcache
+
+# safe production defaults; anything the user sets on the env vars page overrides these
+ENV APP_ENV=production \\
+    APP_DEBUG=false \\
+    LOG_CHANNEL=stderr \\
+    SESSION_DRIVER=file \\
+    CACHE_STORE=file \\
+    CACHE_DRIVER=file
+
+COPY . .
+COPY --from=vendor /app/vendor ./vendor
+{copy_assets_line}
+# make the folders Laravel writes to, then register the app's packages (the step --no-scripts skipped)
+RUN mkdir -p storage/framework/cache storage/framework/sessions storage/framework/views storage/logs bootstrap/cache \\
+ && chmod -R 775 storage bootstrap/cache \\
+ && php artisan package:discover --ansi
+
+EXPOSE {plan.port}
+CMD {cmd}
+"""
+
+    return vendor_stage + assets_stage + run_stage
+
 DOCKERIGNORE = [
     # secrets
     "**/.env", "**/.env.*", "!**/.env.example",
@@ -108,6 +169,18 @@ DOCKERIGNORE = [
     "Dockerfile", ".dockerignore",
 ]
 
+# extra ignores only for Laravel apps (kept separate so other apps' "vendor" folders aren't touched)
+LARAVEL_DOCKERIGNORE = [
+    "vendor",                   # reinstalled by composer inside the image
+    "public/hot",               # left by "npm run dev": Laravel would look for a dev server and load no CSS
+    "public/build",             # rebuilt inside the image
+    "bootstrap/cache/*.php",    # cached config/routes from the user's laptop, with their local paths
+    "storage/logs/*.log",
+    "storage/framework/sessions/*",
+    "storage/framework/views/*",
+    "storage/framework/cache/data/*",
+]
+
 RENDERERS = {
     "static": render_static,
     "vite": render_vite,
@@ -115,6 +188,7 @@ RENDERERS = {
     "node-server": render_node,
     "fastapi": render_fastapi,
     "flask": render_fastapi,  
+    "laravel": render_laravel,
 }
 
 def render_dockerfile(plan: BuildPlan) -> str:
@@ -123,6 +197,10 @@ def render_dockerfile(plan: BuildPlan) -> str:
         raise ValueError(f"No Dockerfile template for framework: {plan.framework}")
     return renderer(plan)
 
-def render_dockerignore() -> str:
+def render_dockerignore(plan: BuildPlan | None = None) -> str:
     # one pattern per line
-    return "\n".join(DOCKERIGNORE) + "\n"  
+    # pass the plan to get the Laravel extras; calling it with no plan works exactly like before
+    patterns = DOCKERIGNORE
+    if plan is not None and plan.framework == "laravel":
+        patterns = DOCKERIGNORE + LARAVEL_DOCKERIGNORE
+    return "\n".join(patterns) + "\n"

@@ -6,9 +6,9 @@ class BuildPlan(BaseModel):
     """
     The generator's decision on how to build one service.
     """
-    framework: Literal["next", "vite", "node-server", "fastapi", "flask", "static"]
+    framework: Literal["next", "vite", "node-server", "fastapi", "flask", "static", "laravel"]
     runtime_version: str | None = None
-    package_manager: Literal["npm", "pnpm", "yarn", "bun", "pip", "uv", "poetry"] | None = None
+    package_manager: Literal["npm", "pnpm", "yarn", "bun", "pip", "uv", "poetry", "composer"] | None = None
     has_lockfile: bool = False
     install_command: str | None = None
     build_command: str | None = None

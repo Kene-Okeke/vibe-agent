@@ -90,16 +90,36 @@ PORT_BY_FRAMEWORK = {
     "vite": 80,            # Caddy serves the built files on port 80
     "static": 80,          # same: Caddy
     "flask": 5000,         
+    "laravel": 8080,       # FrankenPHP listens on 8080
 }
 
 DEFAULT_RUNTIME = {
     "node": "22",
     "python": "3.12",
     "bun": "1",
+    "php": "8.3",
 }
+
+# PHP versions the FrankenPHP image ships (dunglas/frankenphp:1-php8.x)
+PHP_VERSIONS_WE_RUN = ["8.2", "8.3", "8.4"]
+
+# Laravel: cache config at START (not build), because APP_KEY and the database
+# settings only exist as env vars when the container runs
+LARAVEL_START = "php artisan config:cache && frankenphp php-server --root public/ --listen :8080"
 
 def read_package_json(manifest: Manifest) -> dict:
     text = manifest.marker_files.get("package.json")
+    if text is None:
+        return {}
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return {}
+
+
+def read_composer_json(manifest: Manifest) -> dict:
+    # same idea as read_package_json, for PHP's composer.json
+    text = manifest.marker_files.get("composer.json")
     if text is None:
         return {}
     try:
@@ -141,6 +161,13 @@ def workspace_app_path(manifest: Manifest) -> str | None:
 
 def detect_framework(manifest: Manifest) -> str | None:
     #framework: Literal["next", "vite", "node-server", "fastapi", "static"]
+
+    # Laravel first: a Laravel app ALSO has a package.json with vite in it
+    # (only to build its CSS/JS), so checking package.json first would call it "vite"
+    composer_json = read_composer_json(manifest)
+    if "laravel/framework" in composer_json.get("require", {}):
+        return "laravel"
+
     package_json = read_package_json(manifest)
     if package_json:
         dependencies = package_json.get("dependencies", {})| package_json.get("devDependencies",{}) 
@@ -392,9 +419,58 @@ def detect_runtime_version(manifest: Manifest, framework: str, package_manager: 
     return DEFAULT_RUNTIME["node"]
 
 
+def detect_php_version(manifest: Manifest) -> str:
+    # composer.json says e.g. "php": "^8.3" or ">=8.2" → take the first "8.x"
+    wanted = read_composer_json(manifest).get("require", {}).get("php", "")
+    match = re.search(r"(\d+\.\d+)", wanted)
+    if match is None:
+        return DEFAULT_RUNTIME["php"]
+
+    version = match.group(1)
+    if version in PHP_VERSIONS_WE_RUN:
+        return version
+
+    # older than we ship (e.g. "^8.1") → the oldest we have; "^8.1" allows it
+    if version < PHP_VERSIONS_WE_RUN[0]:
+        return PHP_VERSIONS_WE_RUN[0]
+
+    # anything else we don't recognise → our default
+    return DEFAULT_RUNTIME["php"]
+
+
+def make_laravel_plan(manifest: Manifest) -> BuildPlan:
+    # PHP packages: composer, without dev tools, with a fast autoloader
+    install_command = "composer install --no-dev --optimize-autoloader"
+
+    # front-end assets: only if the app has a package.json (Vite builds CSS/JS into public/build)
+    build_command = None
+    if "package.json" in manifest.marker_files:
+        if "package-lock.json" in manifest.files:
+            build_command = "npm ci && npm run build"
+        else:
+            build_command = "npm install && npm run build"
+
+    return BuildPlan(
+        framework="laravel",
+        runtime_version=detect_php_version(manifest),
+        package_manager="composer",
+        has_lockfile="composer.lock" in manifest.files,
+        install_command=install_command,
+        build_command=build_command,
+        start_command=LARAVEL_START,
+        output_dir=None,                       # Laravel serves public/ itself, nothing to copy out
+        port=PORT_BY_FRAMEWORK["laravel"],
+        confidence="high",
+    )
+
+
 def make_build_plan(manifest: Manifest) -> BuildPlan:
     # 1. what kind of app is this?
     framework = detect_framework(manifest)
+
+    # Laravel has its own recipe (composer + optional npm), so it gets its own plan
+    if framework == "laravel":
+        return make_laravel_plan(manifest)
 
     # 2. how are its packages installed?
     package_manager = detect_package_manager(manifest)

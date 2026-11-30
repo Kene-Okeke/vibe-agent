@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -56,6 +57,49 @@ def keep_alive(worker_id: str, job_id: int) -> threading.Event:
     return stop
 
 
+def set_step(worker_id: str, job_id: int, step: str) -> None:
+    # tells the API what to show the user right now. it goes through the heartbeat, which also extends the lease
+    status, body = post("/internal/jobs/" + str(job_id) + "/heartbeat", {"worker_id": worker_id, "step": step})
+    if status != 200:
+        print(worker_id, "could not set step for job", job_id, "->", status)
+
+
+# plain-words reasons the user sees when a build fails. None = the API shows its general message
+UNSUPPORTED_REASON = "We can't deploy this kind of project yet. We support React, Vite, static sites, Node, FastAPI and Flask."
+NO_APP_REASON = "We couldn't find an app in this ZIP. Make sure it contains your project files, like package.json or index.html."
+CRASHED_REASON = "Your app started but stopped right away. Check that it runs on your computer first."
+
+
+def plain_reason(logs: str) -> str | None:
+    if 'Missing script: "build"' in logs:
+        return "We couldn't find how to build your app. Your package.json needs a \"build\" script."
+    match = re.search(r'(?:Could not resolve|failed to resolve import) "([^"]+)"', logs) or re.search(r"Cannot find module '([^']+)'", logs)
+    if match:
+        return "A file your code imports is missing: " + match.group(1) + ". Check the file name matches exactly, including capital letters."
+    match = re.search(r"ModuleNotFoundError: No module named '([^']+)'", logs)
+    if match:
+        return "Your app uses the Python package " + match.group(1) + ", but it isn't in requirements.txt."
+    if "ERESOLVE" in logs:
+        return "Your app's packages don't work together. Run npm install on your computer, then upload again."
+    if logs.startswith("Build took longer than"):
+        return "Your app took too long to build. Try removing unused packages and upload again."
+    return None
+
+
+def add_build_args(dockerfile: str, names: list[str]) -> str:
+    # a --build-arg only reaches the build if the Dockerfile declares it with ARG,
+    # so declare every user variable after each FROM line (each build stage)
+    if not names:
+        return dockerfile
+    lines = []
+    for line in dockerfile.splitlines():
+        lines.append(line)
+        if line.strip().upper().startswith("FROM "):
+            for name in names:
+                lines.append("ARG " + name)
+    return "\n".join(lines) + "\n"
+
+
 def generate(manifest: Manifest) -> dict:
     # 1. decide how to build it (rules, plus the LLM if something was unknown)
     try:
@@ -104,6 +148,7 @@ def finish(worker_id: str, job_id: int, outcome: dict) -> None:
         "success": outcome["success"],
         "url": outcome["url"],
         "logs": outcome["logs"][-MAX_LOG_CHARACTERS:],
+        "reason": outcome.get("reason"),
         "services": [],
     }
     for service in outcome["services"]:
@@ -112,6 +157,7 @@ def finish(worker_id: str, job_id: int, outcome: dict) -> None:
             "success": service["success"],
             "url": service["url"],
             "logs": service["logs"][-MAX_LOG_CHARACTERS:],
+            "container_id": service.get("container_id"),
         })
     status, result = post("/internal/jobs/" + str(job_id) + "/finish", body)
     print(worker_id, "finished job", job_id, "->", status, result)
@@ -130,33 +176,54 @@ def last_line(text: str) -> str:
     return lines[-1]
 
 
-def deploy_one_app(unpacked: str, manifest: Manifest, tag: str) -> dict:
+def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, str], step) -> dict:
     plan = generate(manifest)
     if plan["error"] is not None:
         print("   no Dockerfile:", plan["error"])
-        return {"folder": manifest.folder, "success": False, "url": None, "logs": "no Dockerfile: " + plan["error"]}
+        return {"folder": manifest.folder, "success": False, "url": None, "logs": "no Dockerfile: " + plan["error"], "reason": UNSUPPORTED_REASON}
 
-    result = build(unpacked, manifest, plan["dockerfile"], plan["dockerignore"], tag, plan["build_args"])
+    # the user's variables. servers read all of them when they start (runtime_env).
+    # Vite only puts VITE_ names in the browser bundle, so only those go in at build time,
+    # which keeps server secrets out of the image
+    browser_env = {}
+    for name, value in env.items():
+        if name.startswith("VITE_"):
+            browser_env[name] = value
+    build_args = {**plan["build_args"], **browser_env}
+    runtime_env = {**plan["runtime_env"], **env}
+    dockerfile = add_build_args(plan["dockerfile"], list(browser_env.keys()))
+
+    step("Building your app")
+    result = build(unpacked, manifest, dockerfile, plan["dockerignore"], tag, build_args)
     if not result["ok"]:
         print("   build failed:", last_line(result["logs"]))
-        return {"folder": manifest.folder, "success": False, "url": None, "logs": result["logs"]}
+        return {"folder": manifest.folder, "success": False, "url": None, "logs": result["logs"], "reason": plain_reason(result["logs"])}
 
-    run_result = run(tag, plan["port"], plan["runtime_env"])
+    step("Starting your app")
+    run_result = run(tag, plan["port"], runtime_env)
     if not run_result["ok"]:
         print("   run failed:", first_line(run_result["logs"]))
-        return {"folder": manifest.folder, "success": False, "url": None, "logs": result["logs"] + run_result["logs"]}
+        reason = plain_reason(run_result["logs"]) or CRASHED_REASON
+        return {"folder": manifest.folder, "success": False, "url": None, "logs": result["logs"] + run_result["logs"], "reason": reason}
 
     print("   live at", run_result["url"])
-    return {"folder": manifest.folder, "success": True, "url": run_result["url"], "logs": result["logs"]}
+    return {"folder": manifest.folder, "success": True, "url": run_result["url"], "logs": result["logs"], "container_id": run_result["container_id"]}
 
 
-def deploy_job(job: dict) -> dict:
+def deploy_job(job: dict, worker_id: str) -> dict:
     path = job["source_path"]
+    env = job.get("env", {})
+
+    def step(text: str) -> None:
+        set_step(worker_id, job["job_id"], text)
+
     try:
         manifests = inspect(path)
     except ValueError as error:
         print("   inspect failed:", error)
-        return {"success": False, "url": None, "logs": "inspect failed: " + str(error), "services": []}
+        return {"success": False, "url": None, "logs": "inspect failed: " + str(error), "reason": NO_APP_REASON, "services": []}
+    if not manifests:
+        return {"success": False, "url": None, "logs": "inspect found no apps", "reason": NO_APP_REASON, "services": []}
 
     services = []
     unpacked = unpack_upload(path)
@@ -164,20 +231,25 @@ def deploy_job(job: dict) -> dict:
         for number, manifest in enumerate(manifests, start=1):
             print("   app", number, "of", len(manifests), ":", manifest.folder, manifest.app_type)
             tag = "deployment-" + str(job["deployment_id"]) + "-" + str(number)
-            services.append(deploy_one_app(unpacked, manifest, tag))
+            services.append(deploy_one_app(unpacked, manifest, tag, env, step))
     finally:
         shutil.rmtree(unpacked)
 
     success = True
     url = None
     logs = ""
+    reason = None
     for service in services:
         if not service["success"]:
             success = False
+            if reason is None:
+                reason = service.get("reason")   # the first app that failed explains it
         if url is None:
             url = service["url"]
         logs = logs + "== " + service["folder"] + " ==\n" + service["logs"] + "\n"
-    return {"success": success, "url": url, "logs": logs, "services": services}
+    if success:
+        step("Live")
+    return {"success": success, "url": url, "logs": logs, "reason": reason, "services": services}
 
 
 def main() -> None:
@@ -191,9 +263,9 @@ def main() -> None:
         print(worker_id, "got job", job["job_id"], "for", job["source_path"])
         stop_heartbeat = keep_alive(worker_id, job["job_id"])
         try:
-            outcome = deploy_job(job)
+            outcome = deploy_job(job, worker_id)
         except Exception as error:
-            outcome = {"success": False, "url": None, "logs": "worker error: " + str(error), "services": []}
+            outcome = {"success": False, "url": None, "logs": "worker error: " + str(error), "reason": None, "services": []}
 
         stop_heartbeat.set()
         finish(worker_id, job["job_id"], outcome)

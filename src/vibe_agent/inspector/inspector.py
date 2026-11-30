@@ -12,7 +12,7 @@ FOLDERS_TO_SKIP =[
 
 # folders a build never needs: they are not counted toward MAX_FILES / MAX_TOTAL_SIZE,
 # and unpack_upload never extracts them (people often zip node_modules or .git by mistake)
-NEVER_NEEDED = ["__MACOSX", "node_modules", ".git", ".venv", "venv", "__pycache__"]
+NEVER_NEEDED = ["__MACOSX", "node_modules", ".git", ".venv", "venv", "__pycache__", "vendor"]   # vendor = PHP Composer packages
 
 
 def is_never_needed(name: str) -> bool:

@@ -13,9 +13,12 @@ MAX_ATTEMPTS = 3
 BUILD_TIMEOUT_SECONDS = 600
 
 
-def write_build_files(folder: str, plan: BuildPlan) -> None:
+def write_build_files(folder: str, plan: BuildPlan, edit_dockerfile=None) -> None:
     # (re)write the Dockerfile and .dockerignore from the CURRENT plan
-    (Path(folder) / "Dockerfile").write_text(render_dockerfile(plan))
+    dockerfile = render_dockerfile(plan)
+    if edit_dockerfile is not None:
+        dockerfile = edit_dockerfile(dockerfile)      # e.g. the worker adds ARG lines for the user's VITE_ variables
+    (Path(folder) / "Dockerfile").write_text(dockerfile)
     (Path(folder) / ".dockerignore").write_text(render_dockerignore())
 
 
@@ -26,24 +29,32 @@ def read_files(folder: str, paths: list[str]) -> dict[str, str]:
         contents[path] = (Path(folder) / path).read_text()
     return contents
 
-def fix_and_rebuild(folder: str, plan: BuildPlan, files: list[str], tag: str, approve) -> dict:
+def fix_and_rebuild(folder: str, plan: BuildPlan, files: list[str], tag: str, approve,
+                    build_args: dict[str, str] | None = None, edit_dockerfile=None, clean_log=None) -> dict:
+    # build_args: the user's build-time variables, so every rebuild gets them too
+    # edit_dockerfile: a function run on each new Dockerfile before it is written
+    # clean_log: a function run on each build log before it goes to the LLM (the worker uses it to hide user secrets)
     last_log = ""      # the most recent trimmed build log, so every failure can carry it
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
         print(f"\n--- attempt {attempt} ---")
 
         # 1. build from the CURRENT plan
-        write_build_files(folder, plan)
-        result = build_image(folder, tag, {}, BUILD_TIMEOUT_SECONDS)
+        write_build_files(folder, plan, edit_dockerfile)
+        result = build_image(folder, tag, build_args or {}, BUILD_TIMEOUT_SECONDS)
         if result["ok"]:
             return {"ok": True, "plan": plan, "attempts": attempt}
 
         # 2. it failed: ask the LLM what went wrong, and check its answer
         trimmed = trim_log(result["logs"])
+        if clean_log is not None:
+            trimmed = clean_log(trimmed)
         last_log = trimmed
         picked = pick_relevant_files(trimmed, files)
         contents = read_files(folder, picked)
         prompt = build_fix_prompt("build", trimmed, plan, files, contents)
+        if clean_log is not None:
+            prompt = clean_log(prompt)      # the project files go to the LLM too
         try:
             fix = suggest_fix(prompt)
             check_fix(fix, files, contents)

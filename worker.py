@@ -69,6 +69,36 @@ UNSUPPORTED_REASON = "We can't deploy this kind of project yet. We support React
 NO_APP_REASON = "We couldn't find an app in this ZIP. Make sure it contains your project files, like package.json or index.html."
 CRASHED_REASON = "Your app started but stopped right away. Check that it runs on your computer first."
 
+# auto-fix: when a build fails, Kene's fix loop asks the LLM what went wrong and rebuilds (up to 3 times).
+# AUTO_FIX=off turns it off. It also needs GEMINI_API_KEY in .env.
+# AUTO_FIX_CODE=on also lets it edit the user's code (only the unpacked copy, never their ZIP).
+# Off by default: plan fixes (commands, port, versions) only.
+AUTO_FIX = os.getenv("AUTO_FIX", "on") == "on"
+AUTO_FIX_CODE = os.getenv("AUTO_FIX_CODE", "off") == "on"
+
+
+def redact(text: str, env: dict[str, str]) -> str:
+    # same rule as the API: hide every user value (4+ characters) before it leaves the worker
+    for value in env.values():
+        if len(value) >= 4:
+            text = text.replace(value, "●●●● redacted")
+    return text
+
+
+def can_auto_fix(unpacked: str, manifest: Manifest) -> bool:
+    if not AUTO_FIX or not os.getenv("GEMINI_API_KEY"):
+        return False
+    # the fix loop reads files relative to the folder it builds in,
+    # so only use it when the app builds in its own folder (not from a workspace root)
+    app_folder = os.path.normpath(os.path.join(unpacked, manifest.folder))
+    return os.path.normpath(find_build_folder(unpacked, manifest)) == app_folder
+
+
+def approve_code_fix(fix) -> bool:
+    if AUTO_FIX_CODE:
+        print("   applying code fix:", fix.explanation)
+    return AUTO_FIX_CODE
+
 
 def plain_reason(logs: str) -> str | None:
     if 'Missing script: "build"' in logs:
@@ -132,6 +162,7 @@ def generate(manifest: Manifest) -> dict:
         "runtime_env": {},
         "warnings": warnings,
         "error": None,
+        "plan": plan,
     }
 
 
@@ -195,12 +226,32 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
 
     step("Building your app")
     result = build(unpacked, manifest, dockerfile, plan["dockerignore"], tag, build_args)
+    port = plan["port"]
     if not result["ok"]:
         print("   build failed:", last_line(result["logs"]))
-        return {"folder": manifest.folder, "success": False, "url": None, "logs": result["logs"], "reason": plain_reason(result["logs"])}
+        if not can_auto_fix(unpacked, manifest):
+            return {"folder": manifest.folder, "success": False, "url": None, "logs": result["logs"], "reason": plain_reason(result["logs"])}
+
+        step("Fixing a problem with your app")
+        try:
+            fixed = fix_and_rebuild(
+                find_build_folder(unpacked, manifest), plan["plan"], manifest.files, tag, approve_code_fix,
+                build_args=build_args,
+                edit_dockerfile=lambda text: add_build_args(text, list(browser_env.keys())),
+                clean_log=lambda text: redact(text, env),
+            )
+        except Exception as error:      # the fix loop must never crash the job
+            fixed = {"ok": False, "reason": "fix loop crashed: " + str(error)}
+        if not fixed["ok"]:
+            print("   auto-fix failed:", fixed["reason"])
+            logs = result["logs"] + "\n== auto-fix ==\n" + fixed["reason"] + "\n" + fixed.get("log", "")
+            return {"folder": manifest.folder, "success": False, "url": None, "logs": logs, "reason": plain_reason(result["logs"])}
+        print("   auto-fix worked after", fixed["attempts"], "attempt(s)")
+        port = fixed["plan"].port
+        result = {"ok": True, "logs": result["logs"] + "\n== auto-fix worked after " + str(fixed["attempts"]) + " attempt(s) ==\n"}
 
     step("Starting your app")
-    run_result = run(tag, plan["port"], runtime_env)
+    run_result = run(tag, port, runtime_env)
     if not run_result["ok"]:
         print("   run failed:", first_line(run_result["logs"]))
         reason = plain_reason(run_result["logs"]) or CRASHED_REASON

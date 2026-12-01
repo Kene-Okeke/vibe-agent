@@ -16,6 +16,9 @@ NAME = r"[A-Z][A-Z0-9_]{2,}"          # DATABASE_URL, APP_KEY, ... (3+ character
 LARAVEL_SERVER_DATABASES = {"mysql", "mariadb", "pgsql", "sqlsrv"}
 LARAVEL_DATABASE_NAMES = ["DB_CONNECTION", "DB_HOST", "DB_PORT", "DB_DATABASE", "DB_USERNAME", "DB_PASSWORD"]
 
+# NEW (managed databases): if any of these is set, the project already has (part of) a database of its own
+DATABASE_SETTING_NAMES = ["DATABASE_URL", "DB_URL"] + LARAVEL_DATABASE_NAMES
+
 # error messages that name the variable. group 1 is the name
 CRASH_PATTERNS = [
     # Node / Prisma: Environment variable not found: DATABASE_URL
@@ -61,6 +64,40 @@ def uses_own_tables(app_folder: str) -> bool:
         if name.endswith(".php") and not name.startswith("0001_01_01_"):
             return True
     return False
+
+
+# NEW (managed databases): the database type a Laravel app is set up for ("mysql", "sqlite"...), from the files it ships
+def laravel_connection(app_folder: str) -> str:
+    connection = read_env_example(app_folder).get("DB_CONNECTION", "").strip().lower()
+    if connection:
+        return connection
+    path = os.path.join(app_folder, "config", "database.php")
+    if os.path.isfile(path):
+        with open(path, errors="replace") as file:
+            # 'default' => env('DB_CONNECTION', 'mysql')
+            match = re.search(r"""['"]default['"]\s*=>\s*env\(\s*['"]DB_CONNECTION['"]\s*,\s*['"](\w+)['"]""", file.read())
+        if match:
+            return match.group(1).lower()
+    return "sqlite"                     # what new Laravel apps use
+
+
+# NEW (managed databases): should we make a database without asking? Only for a Laravel app set up for MySQL
+# that has no database settings at all. A PostgreSQL or SQL Server app could break on MySQL, so we still ask
+def should_create_database(framework: str | None, app_folder: str, env: dict[str, str]) -> bool:
+    if framework != "laravel":
+        return False
+    for name in DATABASE_SETTING_NAMES:
+        if is_set(env, name):
+            return False
+    return laravel_connection(app_folder) in {"mysql", "mariadb"}
+
+
+# NEW (managed databases): is this project connected to a database server? (SQLite is a file, not a server)
+def has_database(env: dict[str, str]) -> bool:
+    connection = env.get("DB_CONNECTION", "").strip().lower()
+    if connection == "sqlite":
+        return False
+    return connection in LARAVEL_SERVER_DATABASES or any(is_set(env, name) for name in ["DATABASE_URL", "DB_URL", "DB_HOST"])
 
 
 def missing_before_build(framework: str | None, app_folder: str, env: dict[str, str]) -> list[str]:

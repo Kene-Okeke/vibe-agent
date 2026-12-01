@@ -105,9 +105,9 @@ PHP_VERSIONS_WE_RUN = ["8.2", "8.3", "8.4"]
 
 # Laravel: cache config at START (not build), because APP_KEY and the database
 # settings only exist as env vars when the container runs
-# then create/update the tables. --force: in production, migrate asks "are you sure?" and nobody is there to answer.
-# && means the server only starts if the migrations worked
-LARAVEL_START = "php artisan config:cache && php artisan migrate --force && frankenphp php-server --root public/ --listen :8080"
+# CHANGED (managed databases): migrate moved out of here. The worker now runs it in the "database" stage
+# (builder/database.py), so its output shows on the page and a failure is reported
+LARAVEL_START = "php artisan config:cache && frankenphp php-server --root public/ --listen :8080"
 
 def read_package_json(manifest: Manifest) -> dict:
     text = manifest.marker_files.get("package.json")

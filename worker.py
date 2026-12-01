@@ -17,7 +17,10 @@ from vibe_agent.generator.planner import make_build_plan
 from vibe_agent.generator.render import render_dockerfile, render_dockerignore
 from vibe_agent.fixer.loop import fix_and_rebuild
 from vibe_agent.builder.builder import find_build_folder
+from vibe_agent.builder.builder import container_logs, is_running, remove_container
+from vibe_agent.builder.database import run_laravel_migrations
 from vibe_agent.missing_env import missing_before_build, missing_from_crash, read_env_example, local_address_warnings
+from vibe_agent.missing_env import DATABASE_SETTING_NAMES, has_database, should_create_database
 
 load_dotenv()
 API_URL = os.environ["API_URL"]
@@ -78,7 +81,7 @@ class Progress:
         self.last_sent = 0.0
 
     def set_stage(self, stage: str) -> None:
-        # stage keys are shared with the frontend: queued, source, build, start, ready
+        # stage keys are shared with the frontend: queued, source, build, start, database, ready
         if stage == self.stage:
             return
         self.flush()
@@ -136,7 +139,9 @@ AUTO_FIX_CODE = os.getenv("AUTO_FIX_CODE", "off") == "on"
 
 def redact(text: str, env: dict[str, str]) -> str:
     # same rule as the API: hide every user value (4+ characters) before it leaves the worker
-    for value in env.values():
+    # CHANGED (managed databases): longest first. Hiding a short value (like the port) first could
+    # split a password that contains it, and leave the rest of the password showing
+    for value in sorted(env.values(), key=len, reverse=True):
         if len(value) >= 4:
             text = text.replace(value, "●●●● redacted")
     return text
@@ -163,6 +168,9 @@ NO_APP_STEPS = ["Open your ZIP and check your project files are inside", "Upload
 CRASHED_STEPS = ["Run your app on your computer to check it starts", "Upload the fixed ZIP"]
 TOO_MANY_FILES_STEPS = ["Delete node_modules and other build folders", "Zip only your project's own files", "Upload the new ZIP"]
 TOO_BIG_STEPS = ["Remove videos, datasets and other large files", "Upload the new ZIP"]
+# NEW (managed databases): what the user sees when their tables couldn't be created
+MIGRATION_REASON = "Your database migrations failed. See the output below."
+MIGRATION_STEPS = ["Read the red lines in the output", "Fix the migration and upload a new ZIP"]
 MAX_STEPS = 3
 MAX_STEP_CHARACTERS = 70
 
@@ -202,12 +210,13 @@ def explain(logs: str) -> tuple[str | None, list[str]]:
 
 
 def missing_env_steps(names: list[str]) -> list[str]:
-    steps = []
-    if "DB_HOST" in names or "DATABASE_URL" in names:
-        steps.append("Create a free MySQL database (for example on Aiven)")
-    steps.append("Click Add missing variables and paste each value")
-    steps.append("Click Save and redeploy")
-    return short_steps(steps)
+    # CHANGED (managed databases): we can make the database now, so there's no need to go elsewhere
+    database_names = [name for name in names if name in DATABASE_SETTING_NAMES]
+    if database_names and len(database_names) == len(names):
+        return ["Click Create a database for me", "Or use your own database"]
+    if database_names:
+        return ["Choose a database option", "Fill in the other values", "Click Save and redeploy"]
+    return short_steps(["Click Add missing variables and paste each value", "Click Save and redeploy"])
 
 
 def add_build_args(dockerfile: str, names: list[str]) -> str:
@@ -310,7 +319,66 @@ def missing_env_failure(manifest: Manifest, names: list[str], logs: str) -> dict
     return {"folder": manifest.folder, "success": False, "url": None, "logs": logs, "reason": reason, "missing_env": names, "next_steps": missing_env_steps(names)}
 
 
-def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, str], step, progress: Progress) -> dict:
+# NEW (managed databases): asks the API for this project's secrets or database. Returns None if it can't help.
+# The answer holds real values, so it is never printed
+def ask_api(path: str, body: dict) -> dict | None:
+    try:
+        status, answer = post(path, body)
+    except Exception as error:
+        print("   request failed:", path, type(error).__name__)
+        return None
+    if status != 200:
+        print("   request refused:", path, status)
+        return None
+    return answer
+
+
+# NEW (generated secrets): makes the listed secrets we know how to make, and adds them to env.
+# env is the same dict Progress hides values from, so they are hidden in the logs straight away.
+# Returns the names the app didn't have before
+def ensure_secrets(project_id: int | None, names: list[str], env: dict[str, str], progress: Progress) -> list[str]:
+    if project_id is None or not names:
+        return []
+    answer = ask_api("/internal/projects/" + str(project_id) + "/ensure-secrets", {"names": names})
+    if answer is None:
+        return []
+    added = []
+    for name, value in answer["env"].items():
+        if env.get(name) != value:
+            added.append(name)
+        env[name] = value
+    for name in answer["generated"]:
+        progress.log("Generated " + name + " for you", "success")
+    return added
+
+
+# NEW (managed databases): makes this project's database and adds its settings to env (hidden in logs, as above)
+def create_database(project_id: int | None, env: dict[str, str], progress: Progress) -> bool:
+    answer = None
+    if project_id is not None:
+        answer = ask_api("/internal/projects/" + str(project_id) + "/database", {})
+    if answer is None:
+        progress.log("We couldn't create a database automatically.", "warn")
+        return False
+    env.update(answer["env"])
+    progress.log("Created a database for you" if answer["created"] else "Using your existing database", "success")
+    return True
+
+
+# NEW (managed databases): the "database" stage. Creates a Laravel app's tables. Other apps pass straight through
+def set_up_database(framework: str, container_id: str, env: dict[str, str], progress: Progress) -> dict:
+    if not has_database(env):
+        progress.log("No database to set up")
+        return {"ok": True, "logs": ""}
+    if framework != "laravel":
+        progress.log("Automatic migrations aren't available for this kind of app yet")
+        return {"ok": True, "logs": ""}
+    progress.log("Creating your app's tables")
+    return run_laravel_migrations(container_id, progress.log)
+
+
+# CHANGED (managed databases): also takes project_id, to ask for the project's secrets and database
+def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, str], step, progress: Progress, project_id: int | None = None) -> dict:
     plan = generate(manifest)
     if plan["error"] is not None:
         print("   no Dockerfile:", plan["error"])
@@ -318,10 +386,15 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
 
     # variables we know this app can't run without: stop now instead of building for nothing
     app_folder = os.path.join(unpacked, manifest.folder or "")
+    # CHANGED (managed databases): first fill in what we can make ourselves, so we only ask for the rest
+    if plan["plan"].framework == "laravel":
+        ensure_secrets(project_id, ["APP_KEY"], env, progress)
+    if should_create_database(plan["plan"].framework, app_folder, env):
+        create_database(project_id, env, progress)
     missing = missing_before_build(plan["plan"].framework, app_folder, env)
     if missing:
         if "DB_HOST" in missing:
-            progress.log("Your app needs a database. A local SQLite file isn't deployed, so connect a hosted MySQL or PostgreSQL database (for example from Aiven or Neon) and add its settings.", "warn")
+            progress.log("Your app needs a database. A local SQLite file isn't deployed, so choose Create a database for me, or add the settings of your own hosted database.", "warn")
         return missing_env_failure(manifest, missing, "missing before build: " + ", ".join(missing))
     for warning in local_address_warnings(env):
         progress.log(warning, "warn")
@@ -374,6 +447,14 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
     progress.set_stage("start")
     progress.log("Starting " + (manifest.folder or "your app"))
     run_result = run(tag, port, runtime_env)
+    # CHANGED (generated secrets): if it stopped because of a secret we can make, make it and start again.
+    # Each try must add a new secret, so this always ends
+    while not run_result["ok"]:
+        names = missing_from_crash(run_result["logs"], env, list(read_env_example(app_folder)))
+        if not ensure_secrets(project_id, names, env, progress):
+            break
+        runtime_env.update(env)
+        run_result = run(tag, port, runtime_env)
     if not run_result["ok"]:
         print("   run failed:", first_line(run_result["logs"]))
         for line in run_result["logs"].strip().splitlines()[-25:]:
@@ -386,6 +467,26 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
         if reason is None:
             reason, next_steps = CRASHED_REASON, CRASHED_STEPS
         return {"folder": manifest.folder, "success": False, "url": None, "logs": logs, "reason": reason, "next_steps": next_steps}
+
+    # NEW (managed databases): every app goes through this stage, even when there is nothing to do
+    step("Setting up your database")
+    progress.set_stage("database")
+    container_id = run_result["container_id"]
+    database_result = set_up_database(plan["plan"].framework, container_id, env, progress)
+    if not database_result["ok"]:
+        reason, next_steps = MIGRATION_REASON, MIGRATION_STEPS
+        logs = result["logs"] + "\n== migrations ==\n" + database_result["logs"]
+        if not is_running(container_id):     # the app itself stopped, so the migrations aren't to blame
+            reason, next_steps = CRASHED_REASON, CRASHED_STEPS
+            crash = container_logs(container_id)
+            for line in crash.strip().splitlines()[-25:]:
+                progress.log(line)
+            logs = logs + "\n" + crash
+        remove_container(container_id)
+        print("   database setup failed")
+        return {"folder": manifest.folder, "success": False, "url": None, "logs": logs, "reason": reason, "next_steps": next_steps}
+    if database_result["logs"]:
+        result["logs"] = result["logs"] + "\n== migrations ==\n" + database_result["logs"]
 
     print("   live at", run_result["url"])
     return {"folder": manifest.folder, "success": True, "url": run_result["url"], "logs": result["logs"], "container_id": run_result["container_id"]}
@@ -431,7 +532,7 @@ def deploy_all_apps(job: dict, path: str, env: dict[str, str], step, progress: P
         for number, manifest in enumerate(manifests, start=1):
             print("   app", number, "of", len(manifests), ":", manifest.folder, manifest.app_type)
             tag = "deployment-" + str(job["deployment_id"]) + "-" + str(number)
-            service = deploy_one_app(unpacked, manifest, tag, env, step, progress)
+            service = deploy_one_app(unpacked, manifest, tag, env, step, progress, job.get("project_id"))
             if service["success"]:
                 progress.log((manifest.folder or "Your app") + " is running at " + service["url"], "success")
             else:

@@ -142,8 +142,11 @@ ENV APP_ENV=production \\
 COPY . .
 COPY --from=vendor /app/vendor ./vendor
 {copy_assets_line}
-# make the folders Laravel writes to, then register the app's packages (the step --no-scripts skipped)
-RUN mkdir -p storage/framework/cache storage/framework/sessions storage/framework/views storage/logs bootstrap/cache \\
+# remove package caches from the user's laptop (they can list dev-only packages like Pail that
+# --no-dev didn't install), make the folders Laravel writes to, then register the app's packages
+# (the step --no-scripts skipped). The .dockerignore already leaves these caches out; this is a backup.
+RUN rm -f bootstrap/cache/packages.php bootstrap/cache/services.php \\
+ && mkdir -p storage/framework/cache storage/framework/sessions storage/framework/views storage/logs bootstrap/cache \\
  && chmod -R 775 storage bootstrap/cache \\
  && php artisan package:discover --ansi
 

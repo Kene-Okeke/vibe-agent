@@ -19,7 +19,7 @@ def write_build_files(folder: str, plan: BuildPlan, edit_dockerfile=None) -> Non
     if edit_dockerfile is not None:
         dockerfile = edit_dockerfile(dockerfile)      # e.g. the worker adds ARG lines for the user's VITE_ variables
     (Path(folder) / "Dockerfile").write_text(dockerfile)
-    (Path(folder) / ".dockerignore").write_text(render_dockerignore())
+    (Path(folder) / ".dockerignore").write_text(render_dockerignore(plan))
 
 
 def read_files(folder: str, paths: list[str]) -> dict[str, str]:

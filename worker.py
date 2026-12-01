@@ -13,7 +13,7 @@ from dotenv import load_dotenv
 from vibe_agent.builder.builder import build, run,unpack_upload
 from vibe_agent.inspector.inspector import inspect
 from vibe_agent.manifest import Manifest
-from vibe_agent.generator.planner import make_build_plan
+from vibe_agent.generator.planner import make_build_plan, php_version_for_lock
 from vibe_agent.generator.render import render_dockerfile, render_dockerignore
 from vibe_agent.fixer.loop import fix_and_rebuild
 from vibe_agent.builder.builder import find_build_folder
@@ -239,7 +239,8 @@ def add_build_args(dockerfile: str, names: list[str]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def generate(manifest: Manifest) -> dict:
+# CHANGED (managed databases): app_folder is new. It is where composer.lock is, to choose the right PHP version
+def generate(manifest: Manifest, app_folder: str | None = None) -> dict:
     # 1. decide how to build it (rules, plus the LLM if something was unknown)
     try:
         plan = make_build_plan(manifest)
@@ -253,6 +254,13 @@ def generate(manifest: Manifest) -> dict:
             "warnings": [],
             "error": str(error),
         }
+
+    # CHANGED (managed databases): use a newer PHP if the app's exact packages need it
+    if plan.framework == "laravel" and app_folder is not None:
+        lock_path = os.path.join(app_folder, "composer.lock")
+        if os.path.isfile(lock_path):
+            with open(lock_path, errors="replace") as file:
+                plan.runtime_version = php_version_for_lock(plan.runtime_version, file.read())
 
        # 2. write the Dockerfile from that plan
     dockerfile = render_dockerfile(plan)
@@ -385,13 +393,14 @@ def set_up_database(framework: str, container_id: str, env: dict[str, str], prog
 
 # CHANGED (managed databases): also takes project_id, to ask for the project's secrets and database
 def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, str], step, progress: Progress, project_id: int | None = None) -> dict:
-    plan = generate(manifest)
+    # CHANGED (managed databases): app_folder moved up here, because generate() needs it now
+    app_folder = os.path.join(unpacked, manifest.folder or "")
+    plan = generate(manifest, app_folder)
     if plan["error"] is not None:
         print("   no Dockerfile:", plan["error"])
         return {"folder": manifest.folder, "success": False, "url": None, "logs": "no Dockerfile: " + plan["error"], "reason": UNSUPPORTED_REASON, "next_steps": UNSUPPORTED_STEPS}
 
     # variables we know this app can't run without: stop now instead of building for nothing
-    app_folder = os.path.join(unpacked, manifest.folder or "")
     # CHANGED (managed databases): first fill in what we can make ourselves, so we only ask for the rest
     if plan["plan"].framework == "laravel":
         ensure_secrets(project_id, ["APP_KEY"], env, progress)

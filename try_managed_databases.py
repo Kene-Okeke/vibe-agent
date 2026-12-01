@@ -8,7 +8,8 @@ os.environ["WORKER_TOKEN"] = "test"
 from types import SimpleNamespace
 import worker
 import vibe_agent.builder.database as database
-from vibe_agent.generator.planner import LARAVEL_START
+import json
+from vibe_agent.generator.planner import LARAVEL_START, php_version_for_lock
 from vibe_agent.missing_env import has_database, laravel_connection, should_create_database
 
 results = []
@@ -42,6 +43,22 @@ check("not Laravel -> no", should_create_database("node-server", mysql, {}), Fal
 check("has_database: none / sqlite / url / mysql",
       [has_database({}), has_database({"DB_CONNECTION": "sqlite", "DB_HOST": "x"}), has_database({"DATABASE_URL": "x"}), has_database({"DB_CONNECTION": "mysql"})],
       [False, False, True, True])
+
+print("--- PHP version")
+def lock(*rules, dev=()):
+    return json.dumps({"packages": [{"require": {"php": r}} for r in rules], "packages-dev": [{"require": {"php": r}} for r in dev]})
+for name, version, text, want in [
+    ("a package needs 8.4.1 -> 8.4", "8.3", lock("^8.2", ">=8.4.1"), "8.4"),
+    ("nothing needs newer -> no change", "8.3", lock("^8.2", "^7.2.5 || ^8.0"), "8.3"),
+    ("| means or", "8.2", lock("^8.2|^8.3|^8.4|^8.5"), "8.2"),
+    ("an upper limit doesn't count", "8.2", lock(">=8.1 <8.5", "<8.6 >=8.2"), "8.2"),
+    ("never moves down", "8.4", lock("^8.1"), "8.4"),
+    ("dev packages don't count", "8.3", lock("^8.2", dev=[">=8.4"]), "8.3"),
+    ("needs newer than we run -> no change", "8.3", lock(">=8.9"), "8.3"),
+    ("broken lock file -> no change", "8.3", "not json", "8.3"),
+    ("empty lock file -> no change", "8.3", "[]", "8.3"),
+]:
+    check(name, php_version_for_lock(version, text), want)
 
 print("--- migrations")
 check("the start command doesn't migrate any more", "migrate" in LARAVEL_START, False)
@@ -107,7 +124,7 @@ def deploy(framework, folder, env, runs=None, migrate_ok=True, alive=True, api_o
     def migrate(container_id, on_line):
         seen.migrated += 1; return {"ok": migrate_ok, "logs": "migration output"}
     worker.post = post; worker.run = run; worker.run_laravel_migrations = migrate
-    worker.generate = lambda manifest: {"error": None, "dockerfile": "FROM x", "dockerignore": "", "port": 80, "build_args": {}, "runtime_env": {}, "plan": SimpleNamespace(framework=framework)}
+    worker.generate = lambda manifest, app_folder: {"error": None, "dockerfile": "FROM x", "dockerignore": "", "port": 80, "build_args": {}, "runtime_env": {}, "plan": SimpleNamespace(framework=framework)}
     worker.build = lambda *args, **kwargs: {"ok": True, "logs": "built"}
     worker.is_running = lambda container_id: alive
     worker.container_logs = lambda container_id: "app crash output"

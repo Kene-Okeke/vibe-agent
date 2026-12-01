@@ -440,6 +440,37 @@ def detect_php_version(manifest: Manifest) -> str:
     return DEFAULT_RUNTIME["php"]
 
 
+# NEW (managed databases): the oldest PHP a rule like "^8.2|^8.4" or ">=8.4.1" accepts, as (8, 2) or (8, 4)
+def oldest_php_allowed(rule: str) -> tuple[int, int] | None:
+    oldest = None
+    for part in re.split(r"\|\|?", rule):                       # | and || both mean "or"
+        part = re.sub(r"(<=?|!=)\s*[\d.*]+", "", part)         # upper limits don't say what the oldest is
+        match = re.search(r"(\d+)(?:\.(\d+))?", part)
+        if match:
+            version = (int(match.group(1)), int(match.group(2) or 0))
+            if oldest is None or version < oldest:
+                oldest = version
+    return oldest
+
+
+# NEW (managed databases): composer.json can allow PHP 8.3 while the exact packages in composer.lock need 8.4
+# (it happens when the app was made on a newer PHP). Then the app stops with a syntax error.
+# Moves up to the first version we run that all the packages accept. Never moves down
+def php_version_for_lock(version: str, lock_text: str) -> str:
+    try:
+        packages = json.loads(lock_text).get("packages", [])   # not packages-dev: we don't install those
+        needed = tuple(int(number) for number in version.split("."))
+        for package in packages:
+            rule = package.get("require", {}).get("php", "")
+            needed = max(needed, oldest_php_allowed(rule) or needed)
+    except (ValueError, AttributeError, TypeError):
+        return version                                         # a broken lock file: keep what we had
+    for choice in PHP_VERSIONS_WE_RUN:
+        if tuple(int(number) for number in choice.split(".")) >= needed:
+            return choice
+    return version                                             # it needs a newer PHP than we run
+
+
 def make_laravel_plan(manifest: Manifest) -> BuildPlan:
     # PHP packages: composer, without dev tools, with a fast autoloader
     install_command = "composer install --no-dev --optimize-autoloader"

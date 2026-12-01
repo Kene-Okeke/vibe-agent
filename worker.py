@@ -211,7 +211,7 @@ def generate(manifest: Manifest) -> dict:
     # 4. hand everything to the builder, in the shape deploy() expects
     return {
         "dockerfile": dockerfile,
-        "dockerignore": render_dockerignore(),  
+        "dockerignore": render_dockerignore(plan),  
         "port": plan.port,
         "build_args": {},
         "runtime_env": {},

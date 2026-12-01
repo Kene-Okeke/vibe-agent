@@ -205,10 +205,7 @@ def missing_env_steps(names: list[str]) -> list[str]:
     steps = []
     if "DB_HOST" in names or "DATABASE_URL" in names:
         steps.append("Create a free MySQL database (for example on Aiven)")
-    if len(names) == 1:
-        steps.append("Add " + names[0] + " below")
-    else:
-        steps.append("Add the " + str(len(names)) + " settings below")
+    steps.append("Click Add missing variables and paste each value")
     steps.append("Click Save and redeploy")
     return short_steps(steps)
 

@@ -157,20 +157,60 @@ def approve_code_fix(fix) -> bool:
     return AUTO_FIX_CODE
 
 
-def plain_reason(logs: str) -> str | None:
+# what the user can do about each failure: 1 to 3 short steps, shown under "Suggested next steps"
+UNSUPPORTED_STEPS = ["Check your app is React, Vite, static, Node, FastAPI or Flask", "Upload the ZIP again"]
+NO_APP_STEPS = ["Open your ZIP and check your project files are inside", "Upload the ZIP again"]
+CRASHED_STEPS = ["Run your app on your computer to check it starts", "Upload the fixed ZIP"]
+TOO_MANY_FILES_STEPS = ["Delete node_modules and other build folders", "Zip only your project's own files", "Upload the new ZIP"]
+TOO_BIG_STEPS = ["Remove videos, datasets and other large files", "Upload the new ZIP"]
+MAX_STEPS = 3
+MAX_STEP_CHARACTERS = 70
+
+
+def short_steps(steps: list[str]) -> list[str]:
+    # the page has little room: at most 3 steps, each one line
+    result = []
+    for text in steps[:MAX_STEPS]:
+        if len(text) > MAX_STEP_CHARACTERS:
+            text = text[:MAX_STEP_CHARACTERS - 1].rstrip() + "…"
+        result.append(text)
+    return result
+
+
+def explain(logs: str) -> tuple[str | None, list[str]]:
+    # a plain reason and next steps for build errors we recognise. (None, []) when we don't know
     if 'Missing script: "build"' in logs:
-        return "We couldn't find how to build your app. Your package.json needs a \"build\" script."
+        return ("We couldn't find how to build your app. Your package.json needs a \"build\" script.",
+                ['Add a "build" script to package.json', "Upload the new ZIP"])
     match = re.search(r'(?:Could not resolve|failed to resolve import) "([^"]+)"', logs) or re.search(r"Cannot find module '([^']+)'", logs)
     if match:
-        return "A file your code imports is missing: " + match.group(1) + ". Check the file name matches exactly, including capital letters."
+        name = match.group(1)
+        return ("A file your code imports is missing: " + name + ". Check the file name matches exactly, including capital letters.",
+                short_steps(["Check " + name + " exists, with the same capital letters", "Upload the fixed ZIP"]))
     match = re.search(r"ModuleNotFoundError: No module named '([^']+)'", logs)
     if match:
-        return "Your app uses the Python package " + match.group(1) + ", but it isn't in requirements.txt."
+        name = match.group(1)
+        return ("Your app uses the Python package " + name + ", but it isn't in requirements.txt.",
+                short_steps(["Add " + name + " to requirements.txt", "Upload the new ZIP"]))
     if "ERESOLVE" in logs:
-        return "Your app's packages don't work together. Run npm install on your computer, then upload again."
+        return ("Your app's packages don't work together. Run npm install on your computer, then upload again.",
+                ["Run npm install on your computer", "Fix any errors it shows", "Upload the new ZIP"])
     if logs.startswith("Build took longer than"):
-        return "Your app took too long to build. Try removing unused packages and upload again."
-    return None
+        return ("Your app took too long to build. Try removing unused packages and upload again.",
+                ["Remove packages your app doesn't use", "Upload the new ZIP"])
+    return None, []
+
+
+def missing_env_steps(names: list[str]) -> list[str]:
+    steps = []
+    if "DB_HOST" in names or "DATABASE_URL" in names:
+        steps.append("Create a free MySQL database (for example on Aiven)")
+    if len(names) == 1:
+        steps.append("Add " + names[0] + " below")
+    else:
+        steps.append("Add the " + str(len(names)) + " settings below")
+    steps.append("Click Save and redeploy")
+    return short_steps(steps)
 
 
 def add_build_args(dockerfile: str, names: list[str]) -> str:
@@ -238,6 +278,7 @@ def finish(worker_id: str, job_id: int, outcome: dict) -> None:
         "logs": outcome["logs"][-MAX_LOG_CHARACTERS:],
         "reason": outcome.get("reason"),
         "missing_env": outcome.get("missing_env", []),
+        "next_steps": outcome.get("next_steps", []),
         "services": [],
     }
     for service in outcome["services"]:
@@ -269,14 +310,14 @@ def missing_env_failure(manifest: Manifest, names: list[str], logs: str) -> dict
     # the one failure the Deployment page can fix on the spot: it shows a small form for these names
     reason = MISSING_ENV_REASON.format(names=", ".join(names))
     print("   missing variables:", names)
-    return {"folder": manifest.folder, "success": False, "url": None, "logs": logs, "reason": reason, "missing_env": names}
+    return {"folder": manifest.folder, "success": False, "url": None, "logs": logs, "reason": reason, "missing_env": names, "next_steps": missing_env_steps(names)}
 
 
 def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, str], step, progress: Progress) -> dict:
     plan = generate(manifest)
     if plan["error"] is not None:
         print("   no Dockerfile:", plan["error"])
-        return {"folder": manifest.folder, "success": False, "url": None, "logs": "no Dockerfile: " + plan["error"], "reason": UNSUPPORTED_REASON}
+        return {"folder": manifest.folder, "success": False, "url": None, "logs": "no Dockerfile: " + plan["error"], "reason": UNSUPPORTED_REASON, "next_steps": UNSUPPORTED_STEPS}
 
     # variables we know this app can't run without: stop now instead of building for nothing
     app_folder = os.path.join(unpacked, manifest.folder or "")
@@ -307,7 +348,8 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
     if not result["ok"]:
         print("   build failed:", last_line(result["logs"]))
         if not can_auto_fix(unpacked, manifest):
-            return {"folder": manifest.folder, "success": False, "url": None, "logs": result["logs"], "reason": plain_reason(result["logs"])}
+            reason, next_steps = explain(result["logs"])
+            return {"folder": manifest.folder, "success": False, "url": None, "logs": result["logs"], "reason": reason, "next_steps": next_steps}
 
         step("Fixing a problem with your app")
         progress.log("The build failed. Trying an automatic fix.", "warn")
@@ -324,7 +366,8 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
         if not fixed["ok"]:
             print("   auto-fix failed:", fixed["reason"])
             logs = result["logs"] + "\n== auto-fix ==\n" + fixed["reason"] + "\n" + fixed.get("log", "")
-            return {"folder": manifest.folder, "success": False, "url": None, "logs": logs, "reason": plain_reason(result["logs"])}
+            reason, next_steps = explain(result["logs"])
+            return {"folder": manifest.folder, "success": False, "url": None, "logs": logs, "reason": reason, "next_steps": next_steps}
         print("   auto-fix worked after", fixed["attempts"], "attempt(s)")
         progress.log("Automatic fix worked.", "success")
         port = fixed["plan"].port
@@ -342,8 +385,10 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
         missing = missing_from_crash(run_result["logs"], env, list(read_env_example(app_folder)))
         if missing:
             return missing_env_failure(manifest, missing, logs)
-        reason = plain_reason(run_result["logs"]) or CRASHED_REASON
-        return {"folder": manifest.folder, "success": False, "url": None, "logs": logs, "reason": reason}
+        reason, next_steps = explain(run_result["logs"])
+        if reason is None:
+            reason, next_steps = CRASHED_REASON, CRASHED_STEPS
+        return {"folder": manifest.folder, "success": False, "url": None, "logs": logs, "reason": reason, "next_steps": next_steps}
 
     print("   live at", run_result["url"])
     return {"folder": manifest.folder, "success": True, "url": run_result["url"], "logs": result["logs"], "container_id": run_result["container_id"]}
@@ -370,16 +415,16 @@ def deploy_all_apps(job: dict, path: str, env: dict[str, str], step, progress: P
         manifests = inspect(path)
     except ValueError as error:
         print("   inspect failed:", error)
-        reason = NO_APP_REASON
+        reason, next_steps = NO_APP_REASON, NO_APP_STEPS
         if "too many files" in str(error):
-            reason = TOO_MANY_FILES_REASON
+            reason, next_steps = TOO_MANY_FILES_REASON, TOO_MANY_FILES_STEPS
         elif "too big" in str(error):
-            reason = TOO_BIG_REASON
+            reason, next_steps = TOO_BIG_REASON, TOO_BIG_STEPS
         progress.log(reason, "error")
-        return {"success": False, "url": None, "logs": "inspect failed: " + str(error), "reason": reason, "services": []}
+        return {"success": False, "url": None, "logs": "inspect failed: " + str(error), "reason": reason, "next_steps": next_steps, "services": []}
     if not manifests:
         progress.log(NO_APP_REASON, "error")
-        return {"success": False, "url": None, "logs": "inspect found no apps", "reason": NO_APP_REASON, "services": []}
+        return {"success": False, "url": None, "logs": "inspect found no apps", "reason": NO_APP_REASON, "next_steps": NO_APP_STEPS, "services": []}
     for manifest in manifests:
         progress.log("Found " + (manifest.folder or "an app") + " (" + str(manifest.app_type) + ")")
 
@@ -403,18 +448,20 @@ def deploy_all_apps(job: dict, path: str, env: dict[str, str], step, progress: P
     logs = ""
     reason = None
     missing_env = []
+    next_steps = []
     for service in services:
         if not service["success"]:
             success = False
             if reason is None:
                 reason = service.get("reason")   # the first app that failed explains it
                 missing_env = service.get("missing_env", [])
+                next_steps = service.get("next_steps", [])
         if url is None:
             url = service["url"]
         logs = logs + "== " + service["folder"] + " ==\n" + service["logs"] + "\n"
     if success:
         step("Live")
-    return {"success": success, "url": url, "logs": logs, "reason": reason, "services": services, "missing_env": missing_env}
+    return {"success": success, "url": url, "logs": logs, "reason": reason, "services": services, "missing_env": missing_env, "next_steps": next_steps}
 
 
 def main() -> None:

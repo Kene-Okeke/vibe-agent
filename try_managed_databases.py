@@ -46,7 +46,7 @@ check("has_database: none / sqlite / url / mysql",
 print("--- migrations")
 check("the start command doesn't migrate any more", "migrate" in LARAVEL_START, False)
 PASSWORD = "abc3308def456"
-ENV = {"DB_PORT": "3308", "DB_PASSWORD": PASSWORD, "DB_HOST": "db.example.com", "DB_CONNECTION": "mysql",
+ENV = {"SHORT": "3308", "DB_PORT": "3308", "DB_PASSWORD": PASSWORD, "DB_HOST": "db.example.com", "DB_CONNECTION": "mysql",
        "DATABASE_URL": "mysql://u:" + PASSWORD + "@db.example.com:3308/d"}
 sent = []
 real_post = worker.post
@@ -75,6 +75,8 @@ database.build_image_streaming = real_stream
 lines = []
 check("streams a real command's output", (real_stream(["sh", "-c", "echo one; echo two"], None, 10, lines.append)["ok"], lines), (True, ["one", "two"]))
 check("a real failure is reported", real_stream(["sh", "-c", "exit 3"], None, 10, lines.append)["ok"], False)
+
+check("the database type stays readable", worker.redact("pdo_mysql on 3308", {"DB_CONNECTION": "mysql", "DB_PORT": "3308"}), "pdo_mysql on 3308")
 
 print("--- whole deploys (Docker and the API replaced)")
 class Log:

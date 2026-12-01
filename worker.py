@@ -137,11 +137,17 @@ AUTO_FIX = os.getenv("AUTO_FIX", "on") == "on"
 AUTO_FIX_CODE = os.getenv("AUTO_FIX_CODE", "off") == "on"
 
 
+# NEW (managed databases): the database type and port aren't secret. Hiding a common word like "mysql"
+# everywhere made the logs unreadable ("pdo_mysql" became "pdo_●●●● redacted")
+NOT_SECRET_NAMES = {"DB_CONNECTION", "DB_PORT"}
+
+
 def redact(text: str, env: dict[str, str]) -> str:
     # same rule as the API: hide every user value (4+ characters) before it leaves the worker
-    # CHANGED (managed databases): longest first. Hiding a short value (like the port) first could
+    # CHANGED (managed databases): longest first. Hiding a short value first could
     # split a password that contains it, and leave the rest of the password showing
-    for value in sorted(env.values(), key=len, reverse=True):
+    values = [value for name, value in env.items() if name not in NOT_SECRET_NAMES]
+    for value in sorted(values, key=len, reverse=True):
         if len(value) >= 4:
             text = text.replace(value, "●●●● redacted")
     return text

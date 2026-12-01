@@ -1,0 +1,116 @@
+"""Find environment variables a user's app needs but their project doesn't have.
+
+Two checks:
+- before the build: things we know an app can't run without (Laravel's APP_KEY, its database settings)
+- after a crash: error messages that name a missing variable, like KeyError: 'DATABASE_URL'
+
+Only variable NAMES are read here. Values from the user's .env are never read.
+"""
+import os
+import re
+
+NAME = r"[A-Z][A-Z0-9_]{2,}"          # DATABASE_URL, APP_KEY, ... (3+ characters, capitals)
+
+# Laravel apps whose .env.example uses one of these connect to a database server,
+# so they can't run without these settings (the default, sqlite, needs none of them)
+LARAVEL_SERVER_DATABASES = {"mysql", "mariadb", "pgsql", "sqlsrv"}
+LARAVEL_DATABASE_NAMES = ["DB_CONNECTION", "DB_HOST", "DB_PORT", "DB_DATABASE", "DB_USERNAME", "DB_PASSWORD"]
+
+# error messages that name the variable. group 1 is the name
+CRASH_PATTERNS = [
+    # Node / Prisma: Environment variable not found: DATABASE_URL
+    r"Environment variable not found:\s*(" + NAME + r")",
+    # common hand-written checks: Missing environment variable: X / Missing required env var X
+    r"[Mm]issing (?:required )?(?:environment|env) var(?:iable)?s?:?\s*['\"`]?(" + NAME + r")",
+    # pydantic-settings: "DATABASE_URL\n  Field required"
+    r"^\s*(" + NAME + r")\s*\n\s+Field required",
+]
+
+
+# X is not set / X is missing / X is required / X must be set / X is undefined / X is not defined
+GENERIC = r"\b(" + NAME + r")['\"`]?\s+(?:is not set|is missing|is required|must be set|is undefined|is not defined|not set)\b"
+
+
+def is_set(env: dict[str, str], name: str) -> bool:
+    return bool(env.get(name, "").strip())
+
+
+def read_env_example(app_folder: str) -> dict[str, str]:
+    # the example file the app ships ({name: example value}). the real .env is never read
+    for file_name in [".env.example", ".env.sample", ".env.template"]:
+        path = os.path.join(app_folder, file_name)
+        if os.path.isfile(path):
+            names = {}
+            with open(path, errors="replace") as file:
+                for line in file:
+                    match = re.match(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$", line)
+                    if match:
+                        names[match.group(1)] = match.group(2).strip().strip("\"'")
+            return names
+    return {}
+
+
+def missing_before_build(framework: str | None, app_folder: str, env: dict[str, str]) -> list[str]:
+    missing = []
+    if framework == "laravel":
+        # without APP_KEY every page is a 500 error, but the app still "starts", so we check first
+        if not is_set(env, "APP_KEY"):
+            missing.append("APP_KEY")
+        example = read_env_example(app_folder)
+        connection = (env.get("DB_CONNECTION") or example.get("DB_CONNECTION", "")).lower()
+        if connection in LARAVEL_SERVER_DATABASES and not is_set(env, "DB_URL"):
+            for name in LARAVEL_DATABASE_NAMES:
+                if name == "DB_PORT":
+                    continue                    # Laravel has a default port
+                if not is_set(env, name):
+                    missing.append(name)
+    return missing
+
+
+def missing_from_crash(logs: str, env: dict[str, str], example_names: list[str] | None = None) -> list[str]:
+    found = []
+
+    def add(name: str) -> None:
+        if not is_set(env, name) and name not in found:
+            found.append(name)
+
+    # Python: os.environ["X"] -> KeyError: 'X'
+    if "os.environ" in logs or "<frozen os>" in logs or "environ[" in logs:
+        for name in re.findall(r"KeyError: ['\"](" + NAME + r")['\"]", logs):
+            add(name)
+
+    for pattern in CRASH_PATTERNS:
+        for name in re.findall(pattern, logs, flags=re.MULTILINE):
+            add(name)
+
+    # "X is not set", "X is missing", "X is required"...: only trusted when X is in the app's .env.example
+    # or the same line talks about env, because "API_KEY is not defined" can also be a plain code variable
+    for line in logs.splitlines():
+        for name in re.findall(GENERIC, line):
+            if name in (example_names or []) or re.search(r"\benv\b|environment|process\.env|os\.getenv", line, re.IGNORECASE):
+                add(name)
+
+    # Laravel
+    if "MissingAppKeyException" in logs or "No application encryption key has been specified" in logs:
+        add("APP_KEY")
+
+    # supabase-js: "supabaseUrl is required." / "supabaseKey is required."
+    for word, guess in [("supabaseUrl", "SUPABASE_URL"), ("supabaseKey", "SUPABASE_ANON_KEY")]:
+        if word + " is required" in logs:
+            matches = [name for name in (example_names or []) if guess.split("_", 1)[1] in name and "SUPABASE" in name]
+            for name in matches or [guess]:
+                add(name)
+
+    return found
+
+
+def local_address_warnings(env: dict[str, str]) -> list[str]:
+    # a database on "localhost" is the user's own computer. inside the deployed app, localhost is the app itself
+    warnings = []
+    for name, value in env.items():
+        if re.search(r"(URL|URI|HOST)$", name) and re.search(r"\b(localhost|127\.0\.0\.1)\b", value):
+            warnings.append(
+                name + " points to localhost. Once deployed, localhost means your app itself, not your computer, "
+                "so use your hosted database's address (for example from Aiven, Supabase, Neon or PlanetScale)."
+            )
+    return warnings

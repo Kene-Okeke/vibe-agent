@@ -17,6 +17,7 @@ from vibe_agent.generator.planner import make_build_plan
 from vibe_agent.generator.render import render_dockerfile, render_dockerignore
 from vibe_agent.fixer.loop import fix_and_rebuild
 from vibe_agent.builder.builder import find_build_folder
+from vibe_agent.missing_env import missing_before_build, missing_from_crash, read_env_example, local_address_warnings
 
 load_dotenv()
 API_URL = os.environ["API_URL"]
@@ -122,6 +123,7 @@ UNSUPPORTED_REASON = "We can't deploy this kind of project yet. We support React
 NO_APP_REASON = "We couldn't find an app in this ZIP. Make sure it contains your project files, like package.json or index.html."
 CRASHED_REASON = "Your app started but stopped right away. Check that it runs on your computer first."
 TOO_MANY_FILES_REASON = "Your ZIP has more than 2000 files. Zip only your project's own files and try again."
+MISSING_ENV_REASON = "Your app needs settings it doesn't have yet: {names}. Add them and deploy again."
 TOO_BIG_REASON = "Your ZIP is over 200 MB when unzipped. Remove large files like videos or datasets and try again."
 
 # auto-fix: when a build fails, Kene's fix loop asks the LLM what went wrong and rebuilds (up to 3 times).
@@ -235,6 +237,7 @@ def finish(worker_id: str, job_id: int, outcome: dict) -> None:
         "url": outcome["url"],
         "logs": outcome["logs"][-MAX_LOG_CHARACTERS:],
         "reason": outcome.get("reason"),
+        "missing_env": outcome.get("missing_env", []),
         "services": [],
     }
     for service in outcome["services"]:
@@ -262,11 +265,26 @@ def last_line(text: str) -> str:
     return lines[-1]
 
 
+def missing_env_failure(manifest: Manifest, names: list[str], logs: str) -> dict:
+    # the one failure the Deployment page can fix on the spot: it shows a small form for these names
+    reason = MISSING_ENV_REASON.format(names=", ".join(names))
+    print("   missing variables:", names)
+    return {"folder": manifest.folder, "success": False, "url": None, "logs": logs, "reason": reason, "missing_env": names}
+
+
 def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, str], step, progress: Progress) -> dict:
     plan = generate(manifest)
     if plan["error"] is not None:
         print("   no Dockerfile:", plan["error"])
         return {"folder": manifest.folder, "success": False, "url": None, "logs": "no Dockerfile: " + plan["error"], "reason": UNSUPPORTED_REASON}
+
+    # variables we know this app can't run without: stop now instead of building for nothing
+    app_folder = os.path.join(unpacked, manifest.folder or "")
+    missing = missing_before_build(plan["plan"].framework, app_folder, env)
+    if missing:
+        return missing_env_failure(manifest, missing, "missing before build: " + ", ".join(missing))
+    for warning in local_address_warnings(env):
+        progress.log(warning, "warn")
 
     # the user's variables. servers read all of them when they start (runtime_env).
     # Vite only puts VITE_ names in the browser bundle, so only those go in at build time,
@@ -316,8 +334,14 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
     run_result = run(tag, port, runtime_env)
     if not run_result["ok"]:
         print("   run failed:", first_line(run_result["logs"]))
+        for line in run_result["logs"].strip().splitlines()[-25:]:
+            progress.log(line)                 # the end of the crash, so the page shows why
+        logs = result["logs"] + run_result["logs"]
+        missing = missing_from_crash(run_result["logs"], env, list(read_env_example(app_folder)))
+        if missing:
+            return missing_env_failure(manifest, missing, logs)
         reason = plain_reason(run_result["logs"]) or CRASHED_REASON
-        return {"folder": manifest.folder, "success": False, "url": None, "logs": result["logs"] + run_result["logs"], "reason": reason}
+        return {"folder": manifest.folder, "success": False, "url": None, "logs": logs, "reason": reason}
 
     print("   live at", run_result["url"])
     return {"folder": manifest.folder, "success": True, "url": run_result["url"], "logs": result["logs"], "container_id": run_result["container_id"]}
@@ -376,17 +400,19 @@ def deploy_all_apps(job: dict, path: str, env: dict[str, str], step, progress: P
     url = None
     logs = ""
     reason = None
+    missing_env = []
     for service in services:
         if not service["success"]:
             success = False
             if reason is None:
                 reason = service.get("reason")   # the first app that failed explains it
+                missing_env = service.get("missing_env", [])
         if url is None:
             url = service["url"]
         logs = logs + "== " + service["folder"] + " ==\n" + service["logs"] + "\n"
     if success:
         step("Live")
-    return {"success": success, "url": url, "logs": logs, "reason": reason, "services": services}
+    return {"success": success, "url": url, "logs": logs, "reason": reason, "services": services, "missing_env": missing_env}
 
 
 def main() -> None:

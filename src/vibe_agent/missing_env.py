@@ -50,20 +50,39 @@ def read_env_example(app_folder: str) -> dict[str, str]:
     return {}
 
 
+def uses_own_tables(app_folder: str) -> bool:
+    # a Laravel app that added its own migrations (products, orders...) needs a real database.
+    # the 3 that ship with every new Laravel app (0001_01_01_...: users, cache, jobs) don't count,
+    # because we run sessions and cache on files
+    folder = os.path.join(app_folder, "database", "migrations")
+    if not os.path.isdir(folder):
+        return False
+    for name in os.listdir(folder):
+        if name.endswith(".php") and not name.startswith("0001_01_01_"):
+            return True
+    return False
+
+
 def missing_before_build(framework: str | None, app_folder: str, env: dict[str, str]) -> list[str]:
     missing = []
     if framework == "laravel":
         # without APP_KEY every page is a 500 error, but the app still "starts", so we check first
         if not is_set(env, "APP_KEY"):
             missing.append("APP_KEY")
-        example = read_env_example(app_folder)
-        connection = (env.get("DB_CONNECTION") or example.get("DB_CONNECTION", "")).lower()
-        if connection in LARAVEL_SERVER_DATABASES and not is_set(env, "DB_URL"):
-            for name in LARAVEL_DATABASE_NAMES:
-                if name == "DB_PORT":
-                    continue                    # Laravel has a default port
-                if not is_set(env, name):
-                    missing.append(name)
+
+        # the database: the user's SQLite file is never deployed (it's their local data),
+        # so an app with its own tables needs a database server, and one set to mysql/pgsql needs its settings
+        if not is_set(env, "DB_URL"):
+            example = read_env_example(app_folder)
+            connection = (env.get("DB_CONNECTION") or example.get("DB_CONNECTION") or "sqlite").strip().lower()
+            if connection in LARAVEL_SERVER_DATABASES or uses_own_tables(app_folder):
+                for name in LARAVEL_DATABASE_NAMES:
+                    if name == "DB_PORT":
+                        continue                # Laravel has a default port
+                    if name == "DB_CONNECTION" and env.get("DB_CONNECTION", "").strip().lower() in LARAVEL_SERVER_DATABASES:
+                        continue
+                    if name == "DB_CONNECTION" or not is_set(env, name):
+                        missing.append(name)
     return missing
 
 

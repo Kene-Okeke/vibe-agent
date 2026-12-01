@@ -282,6 +282,8 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
     app_folder = os.path.join(unpacked, manifest.folder or "")
     missing = missing_before_build(plan["plan"].framework, app_folder, env)
     if missing:
+        if "DB_HOST" in missing:
+            progress.log("Your app needs a database. A local SQLite file isn't deployed, so connect a hosted MySQL or PostgreSQL database (for example from Aiven or Neon) and add its settings.", "warn")
         return missing_env_failure(manifest, missing, "missing before build: " + ", ".join(missing))
     for warning in local_address_warnings(env):
         progress.log(warning, "warn")

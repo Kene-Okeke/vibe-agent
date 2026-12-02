@@ -87,9 +87,15 @@ def should_create_database(framework: str | None, app_folder: str, env: dict[str
     if framework != "laravel":
         return False
     for name in DATABASE_SETTING_NAMES:
+        if name == "DB_CONNECTION" and env.get(name, "").strip().lower() == "sqlite":
+            continue                    # a SQLite file is never deployed, so this setting can't work here
         if is_set(env, name):
             return False
-    return laravel_connection(app_folder) in {"mysql", "mariadb"}
+    connection = laravel_connection(app_folder)
+    if connection in {"mysql", "mariadb"}:
+        return True
+    # a SQLite app with its own tables (products, orders...) needs a real database once deployed
+    return connection == "sqlite" and uses_own_tables(app_folder)
 
 
 # NEW (managed databases): is this project connected to a database server? (SQLite is a file, not a server)

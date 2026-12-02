@@ -1,4 +1,5 @@
 
+import http.client
 import subprocess
 import tempfile
 import zipfile
@@ -122,15 +123,65 @@ def remove_container( container_id: str ) -> None:
     subprocess.run(["docker", "rm", "-f", container_id], capture_output=True, text=True)
 
 
-def run ( tag:  str, port: int, runtime_env: dict[str, str] ) -> dict:
-    command = ["docker", "run", "-d", "--pull", "never", "-p", "127.0.0.1::" + str(port)] + env_flags(runtime_env) + [tag]
+START_TIMEOUT_SECONDS = 120
+# a path the app probably doesn't have. Not "/": a home page may need database tables,
+# and those are only created after run() (the "database" stage)
+READY_PATH = "/__vibe_ready"
+
+
+def responds(address: str, timeout_seconds: float) -> bool:
+    # any HTTP answer means the app is up, even a 404, a 500 or a redirect (http.client doesn't follow those).
+    # an open port isn't enough: Docker accepts connections before the app is listening
+    connection = http.client.HTTPConnection(address, timeout=timeout_seconds)
+    try:
+        connection.request("GET", READY_PATH)
+        connection.getresponse()
+        return True
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
+def finish_one_request(url: str) -> None:
+    # asks for a page and reads ALL of it, so anything the app logs about it has been written
+    connection = http.client.HTTPConnection(url.removeprefix("http://"), timeout=10)
+    try:
+        connection.request("GET", READY_PATH)
+        connection.getresponse().read()
+    except (OSError, http.client.HTTPException):
+        pass                # only its log lines matter here
+    finally:
+        connection.close()
+    time.sleep(1)           # docker needs a moment to collect the log
+
+
+# connected apps share this network, so a frontend can reach its backend by name
+APPS_NETWORK = "vibe-apps"
+
+
+def make_apps_network() -> None:
+    # fails harmlessly when it already exists. if it's really missing, docker run says so
+    subprocess.run(["docker", "network", "create", APPS_NETWORK], capture_output=True, text=True)
+
+
+# starts the container and waits until the app answers.
+# network_name: joins the apps network, where other apps can reach it by this name
+# "timed_out": True means it kept running but never answered (so it didn't crash)
+def run ( tag:  str, port: int, runtime_env: dict[str, str], timeout_seconds: int = START_TIMEOUT_SECONDS, network_name: str | None = None ) -> dict:
+    network_flags = []
+    if network_name is not None:
+        make_apps_network()
+        network_flags = ["--network", APPS_NETWORK, "--network-alias", network_name]
+    command = ["docker", "run", "-d", "--pull", "never", "-p", "127.0.0.1::" + str(port)] + network_flags + env_flags(runtime_env) + [tag]
 
     result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode != 0:
         return {"ok": False, "logs": result.stderr}
 
     container_id = result.stdout.strip()
-    time.sleep(2)
+    deadline = time.monotonic() + timeout_seconds
+    time.sleep(2)           # also catches apps that answer, then crash straight away
 
     if is_running(container_id) is False:
         logs = container_logs(container_id)
@@ -142,7 +193,24 @@ def run ( tag:  str, port: int, runtime_env: dict[str, str] ) -> dict:
         remove_container(container_id)
         return {"ok": False, "logs": "The container is not listening on port " + str(port)}
 
-    return{"ok": True, "container_id":container_id,"url":'http://' + address}
+    while True:
+        # never wait past the deadline, and at most 10 seconds for one answer
+        remaining = deadline - time.monotonic()
+        if responds(address, max(1, min(10, remaining))):
+            return{"ok": True, "container_id":container_id,"url":'http://' + address}
+
+        if is_running(container_id) is False:
+            logs = container_logs(container_id)
+            remove_container(container_id)
+            return {"ok": False, "logs": logs}
+
+        if time.monotonic() >= deadline:
+            logs = container_logs(container_id)
+            remove_container(container_id)
+            message = "The app did not answer on port " + str(port) + " within " + str(timeout_seconds) + " seconds"
+            return {"ok": False, "timed_out": True, "logs": logs + "\n" + message}
+
+        time.sleep(1)
 
 def build_arg_flags( build_args: dict[str, str] ) -> list[str]:
     flags = []

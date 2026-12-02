@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import secrets
 import sys
 import threading
 import time
@@ -18,7 +19,11 @@ from vibe_agent.generator.render import render_dockerfile, render_dockerignore
 from vibe_agent.fixer.loop import fix_and_rebuild
 from vibe_agent.builder.builder import find_build_folder
 from vibe_agent.builder.builder import container_logs, is_running, remove_container
+from vibe_agent.builder.builder import finish_one_request
 from vibe_agent.builder.database import run_laravel_migrations
+from vibe_agent.connect import add_api_proxy, find_api_variable, find_pair
+from vibe_agent.fixer.propose import apply_approved_fixes, find_early_output, propose_code_fix, to_proposal
+from vibe_agent.generator.planner import detect_framework
 from vibe_agent.missing_env import missing_before_build, missing_from_crash, read_env_example, local_address_warnings
 from vibe_agent.missing_env import DATABASE_SETTING_NAMES, has_database, should_create_database
 
@@ -125,16 +130,16 @@ def line_level(text: str) -> str:
 UNSUPPORTED_REASON = "We can't deploy this kind of project yet. We support React, Vite, static sites, Node, FastAPI and Flask."
 NO_APP_REASON = "We couldn't find an app in this ZIP. Make sure it contains your project files, like package.json or index.html."
 CRASHED_REASON = "Your app started but stopped right away. Check that it runs on your computer first."
+NO_ANSWER_REASON = "Your app started but didn't answer on port {port}. Check that it listens on 0.0.0.0 and that port."
 TOO_MANY_FILES_REASON = "Your ZIP has more than 2000 files. Zip only your project's own files and try again."
 MISSING_ENV_REASON = "Your app needs settings it doesn't have yet: {names}. Add them and deploy again."
 TOO_BIG_REASON = "Your ZIP is over 200 MB when unzipped. Remove large files like videos or datasets and try again."
 
 # auto-fix: when a build fails, Kene's fix loop asks the LLM what went wrong and rebuilds (up to 3 times).
 # AUTO_FIX=off turns it off. It also needs GEMINI_API_KEY in .env.
-# AUTO_FIX_CODE=on also lets it edit the user's code (only the unpacked copy, never their ZIP).
-# Off by default: plan fixes (commands, port, versions) only.
+# On its own it only changes our build settings (commands, port, versions). A change to the user's code is
+# shown to them first, and only made (in the unpacked copy, never their ZIP) after they approve it.
 AUTO_FIX = os.getenv("AUTO_FIX", "on") == "on"
-AUTO_FIX_CODE = os.getenv("AUTO_FIX_CODE", "off") == "on"
 
 
 # NEW (managed databases): the database type and port aren't secret. Hiding a common word like "mysql"
@@ -163,20 +168,24 @@ def can_auto_fix(unpacked: str, manifest: Manifest) -> bool:
 
 
 def approve_code_fix(fix) -> bool:
-    if AUTO_FIX_CODE:
-        print("   applying code fix:", fix.explanation)
-    return AUTO_FIX_CODE
+    # never during a build: the user is asked on the Deployment page, and approving starts a new deployment
+    return False
 
 
 # what the user can do about each failure: 1 to 3 short steps, shown under "Suggested next steps"
 UNSUPPORTED_STEPS = ["Check your app is React, Vite, static, Node, FastAPI or Flask", "Upload the ZIP again"]
 NO_APP_STEPS = ["Open your ZIP and check your project files are inside", "Upload the ZIP again"]
 CRASHED_STEPS = ["Run your app on your computer to check it starts", "Upload the fixed ZIP"]
+NO_ANSWER_STEPS = ["Check the output for errors or a slow startup", "Make your app listen on 0.0.0.0, not localhost", "Upload the fixed ZIP"]
 TOO_MANY_FILES_STEPS = ["Delete node_modules and other build folders", "Zip only your project's own files", "Upload the new ZIP"]
 TOO_BIG_STEPS = ["Remove videos, datasets and other large files", "Upload the new ZIP"]
 # NEW (managed databases): what the user sees when their tables couldn't be created
 MIGRATION_REASON = "Your database migrations failed. See the output below."
 MIGRATION_STEPS = ["Read the red lines in the output", "Fix the migration and upload a new ZIP"]
+# the app answers, but every page is broken (see find_early_output)
+EARLY_OUTPUT_REASON = "Your app started, but its pages don't work: {file} (line {line}) prints something before Laravel can answer."
+FIX_FAILED_REASON = "We couldn't apply the change you approved, because it no longer matches your code."
+FIX_FAILED_STEPS = ["Make the change in your own project", "Upload the new ZIP"]
 MAX_STEPS = 3
 MAX_STEP_CHARACTERS = 70
 
@@ -299,6 +308,7 @@ def finish(worker_id: str, job_id: int, outcome: dict) -> None:
         "reason": outcome.get("reason"),
         "missing_env": outcome.get("missing_env", []),
         "next_steps": outcome.get("next_steps", []),
+        "proposed_fix": outcome.get("proposed_fix"),
         "services": [],
     }
     for service in outcome["services"]:
@@ -391,8 +401,42 @@ def set_up_database(framework: str, container_id: str, env: dict[str, str], prog
     return run_laravel_migrations(container_id, progress.log)
 
 
+# the app is running: do its pages work? None = yes, as far as we can tell.
+# otherwise the failed result, with a code change to ask the user about when the LLM finds one
+def check_pages(unpacked: str, manifest: Manifest, plan, run_result: dict, env: dict[str, str], step, progress: Progress) -> dict | None:
+    if plan.framework != "laravel":
+        return None
+    finish_one_request(run_result["url"])
+    logs = container_logs(run_result["container_id"])
+    found = find_early_output(logs)
+    if found is None:
+        return None
+
+    remove_container(run_result["container_id"])
+    file, line = found
+    reason = EARLY_OUTPUT_REASON.format(file=file, line=line)
+    print("   broken pages:", file, "line", line)
+    error = "PHP error: headers already sent by (output started at /app/" + file + ":" + line + ")"
+    progress.log(error, "error")
+
+    proposal = None
+    if can_auto_fix(unpacked, manifest):
+        step("Looking for a fix")
+        progress.log("Looking for a fix to suggest", "warn")
+        progress.flush()
+        folder = find_build_folder(unpacked, manifest)
+        proposal = propose_code_fix(folder, manifest, plan, error, lambda text: redact(text, env))
+    result = {"folder": manifest.folder, "success": False, "url": None, "logs": logs, "reason": reason, "proposed_fix": proposal}
+    if proposal is None:
+        result["next_steps"] = short_steps(["Remove anything before <?php in " + file, "Upload the fixed ZIP"])
+    return result
+
+
 # CHANGED (managed databases): also takes project_id, to ask for the project's secrets and database
-def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, str], step, progress: Progress, project_id: int | None = None) -> dict:
+# connect (frontends): {"variable", "upstream"}, the backend to send /api to
+# network_name: the name other apps can reach this one by
+def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, str], step, progress: Progress, project_id: int | None = None,
+                   connect: dict | None = None, network_name: str | None = None) -> dict:
     # CHANGED (managed databases): app_folder moved up here, because generate() needs it now
     app_folder = os.path.join(unpacked, manifest.folder or "")
     plan = generate(manifest, app_folder)
@@ -421,9 +465,23 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
     for name, value in env.items():
         if name.startswith("VITE_"):
             browser_env[name] = value
+    connect_env = {}
+    if connect is not None:
+        browser_env[connect["variable"]] = ""      # so the browser asks its own address for /api/...
+        connect_env["VIBE_API_UPSTREAM"] = connect["upstream"]
     build_args = {**plan["build_args"], **browser_env}
-    runtime_env = {**plan["runtime_env"], **env}
-    dockerfile = add_build_args(plan["dockerfile"], list(browser_env.keys()))
+    runtime_env = {**plan["runtime_env"], **env, **connect_env}
+
+    def edit_dockerfile(text: str) -> str:
+        text = add_build_args(text, list(browser_env.keys()))
+        if connect is not None:
+            text = add_api_proxy(text)
+        return text
+
+    dockerfile = edit_dockerfile(plan["dockerfile"])
+    run_options = {}
+    if network_name is not None:
+        run_options["network_name"] = network_name
 
     step("Building your app")
     progress.set_stage("build")
@@ -443,7 +501,7 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
             fixed = fix_and_rebuild(
                 find_build_folder(unpacked, manifest), plan["plan"], manifest.files, tag, approve_code_fix,
                 build_args=build_args,
-                edit_dockerfile=lambda text: add_build_args(text, list(browser_env.keys())),
+                edit_dockerfile=edit_dockerfile,
                 clean_log=lambda text: redact(text, env),
             )
         except Exception as error:      # the fix loop must never crash the job
@@ -452,7 +510,13 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
             print("   auto-fix failed:", fixed["reason"])
             logs = result["logs"] + "\n== auto-fix ==\n" + fixed["reason"] + "\n" + fixed.get("log", "")
             reason, next_steps = explain(result["logs"])
-            return {"folder": manifest.folder, "success": False, "url": None, "logs": logs, "reason": reason, "next_steps": next_steps}
+            proposal = None
+            fix = fixed.get("fix")
+            if fix is not None and fix.kind == "code":      # it needs the user's approval
+                proposal = to_proposal(find_build_folder(unpacked, manifest), manifest, fix)
+            if proposal is not None:
+                reason, next_steps = reason or fix.explanation, []      # the page says how to approve it
+            return {"folder": manifest.folder, "success": False, "url": None, "logs": logs, "reason": reason, "next_steps": next_steps, "proposed_fix": proposal}
         print("   auto-fix worked after", fixed["attempts"], "attempt(s)")
         progress.log("Automatic fix worked.", "success")
         port = fixed["plan"].port
@@ -461,7 +525,7 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
     step("Starting your app")
     progress.set_stage("start")
     progress.log("Starting " + (manifest.folder or "your app"))
-    run_result = run(tag, port, runtime_env)
+    run_result = run(tag, port, runtime_env, **run_options)
     # CHANGED (generated secrets): if it stopped because of a secret we can make, make it and start again.
     # Each try must add a new secret, so this always ends
     while not run_result["ok"]:
@@ -469,7 +533,7 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
         if not ensure_secrets(project_id, names, env, progress):
             break
         runtime_env.update(env)
-        run_result = run(tag, port, runtime_env)
+        run_result = run(tag, port, runtime_env, **run_options)
     if not run_result["ok"]:
         print("   run failed:", first_line(run_result["logs"]))
         for line in run_result["logs"].strip().splitlines()[-25:]:
@@ -481,7 +545,15 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
         reason, next_steps = explain(run_result["logs"])
         if reason is None:
             reason, next_steps = CRASHED_REASON, CRASHED_STEPS
+            if run_result.get("timed_out"):      # it's still running, it just never answered
+                reason, next_steps = NO_ANSWER_REASON.format(port=port), NO_ANSWER_STEPS
         return {"folder": manifest.folder, "success": False, "url": None, "logs": logs, "reason": reason, "next_steps": next_steps}
+
+    # before the database stage, so a broken app never changes the user's database
+    broken = check_pages(unpacked, manifest, plan["plan"], run_result, env, step, progress)
+    if broken is not None:
+        broken["logs"] = result["logs"] + "\n== app output ==\n" + broken["logs"]
+        return broken
 
     # NEW (managed databases): every app goes through this stage, even when there is nothing to do
     step("Setting up your database")
@@ -504,7 +576,7 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
         result["logs"] = result["logs"] + "\n== migrations ==\n" + database_result["logs"]
 
     print("   live at", run_result["url"])
-    return {"folder": manifest.folder, "success": True, "url": run_result["url"], "logs": result["logs"], "container_id": run_result["container_id"]}
+    return {"folder": manifest.folder, "success": True, "url": run_result["url"], "logs": result["logs"], "container_id": run_result["container_id"], "port": port}
 
 
 def deploy_job(job: dict, worker_id: str) -> dict:
@@ -519,6 +591,36 @@ def deploy_job(job: dict, worker_id: str) -> dict:
         return deploy_all_apps(job, path, env, step, progress)
     finally:
         progress.flush()     # every line reaches the API before finish is called
+
+
+def apply_approved(unpacked: str, manifests: list[Manifest], fixes: list[dict], progress: Progress) -> str | None:
+    # puts the code changes the user approved into our unpacked copy. Returns an error, or None when all is well
+    for fix in fixes:
+        matches = [manifest for manifest in manifests if manifest.folder == fix["folder"]]
+        if not matches:
+            return "no app in " + fix["folder"]
+        try:
+            apply_approved_fixes(os.path.join(unpacked, fix["folder"]), matches[0], [fix])
+        except (ValueError, OSError) as error:
+            return str(error)
+        for edit in fix["edits"]:
+            progress.log("Applied the change you approved to " + fix["folder"] + edit["file"], "success")
+    return None
+
+
+def plan_connection(unpacked: str, manifests: list[Manifest], env: dict[str, str], progress: Progress) -> tuple:
+    # (frontend, backend, variable). All None when there is nothing to connect, or it isn't clear how
+    pair = find_pair([detect_framework(manifest) for manifest in manifests])
+    if pair is None:
+        return None, None, None
+    frontend, backend = pair
+    variable, unset = find_api_variable(os.path.join(unpacked, manifests[frontend].folder), env)
+    if variable is None:
+        if unset:
+            progress.log("Your frontend uses " + ", ".join(unset) + ", but it isn't set. If it's your backend's address, the frontend can't reach it yet.", "warn")
+        return None, None, None
+    progress.log("Connecting " + manifests[frontend].folder + " to " + manifests[backend].folder + " (" + variable + ")")
+    return frontend, backend, variable
 
 
 def deploy_all_apps(job: dict, path: str, env: dict[str, str], step, progress: Progress) -> dict:
@@ -541,20 +643,46 @@ def deploy_all_apps(job: dict, path: str, env: dict[str, str], step, progress: P
     for manifest in manifests:
         progress.log("Found " + (manifest.folder or "an app") + " (" + str(manifest.app_type) + ")")
 
-    services = []
+    results = {}         # position in the ZIP -> result. A backend can be deployed before its frontend
     unpacked = unpack_upload(path)
     try:
-        for number, manifest in enumerate(manifests, start=1):
+        fix_error = apply_approved(unpacked, manifests, job.get("approved_fixes") or [], progress)
+        if fix_error is not None:
+            progress.log(FIX_FAILED_REASON, "error")
+            return {"success": False, "url": None, "logs": "approved fix failed: " + fix_error, "reason": FIX_FAILED_REASON, "next_steps": FIX_FAILED_STEPS, "services": []}
+
+        order = list(range(len(manifests)))
+        frontend, backend, variable = plan_connection(unpacked, manifests, env, progress)
+        if variable is not None:
+            order = [backend, frontend]
+            # a new name every time, so a retry never reaches an older copy of the backend
+            backend_name = "deployment-" + str(job["deployment_id"]) + "-api-" + secrets.token_hex(4)
+
+        for position in order:
+            manifest = manifests[position]
+            number = position + 1
             print("   app", number, "of", len(manifests), ":", manifest.folder, manifest.app_type)
             tag = "deployment-" + str(job["deployment_id"]) + "-" + str(number)
-            service = deploy_one_app(unpacked, manifest, tag, env, step, progress, job.get("project_id"))
+            options = {}
+            if variable is not None and position == backend:
+                options = {"network_name": backend_name}
+            if variable is not None and position == frontend:
+                if not results[backend]["success"]:
+                    progress.log("Skipped " + manifest.folder + " because its backend didn't start", "warn")
+                    continue
+                options = {
+                    "network_name": tag + "-" + secrets.token_hex(4),
+                    "connect": {"variable": variable, "upstream": backend_name + ":" + str(results[backend]["port"])},
+                }
+            service = deploy_one_app(unpacked, manifest, tag, env, step, progress, job.get("project_id"), **options)
             if service["success"]:
                 progress.log((manifest.folder or "Your app") + " is running at " + service["url"], "success")
             else:
                 progress.log(service.get("reason") or "This app could not be deployed.", "error")
-            services.append(service)
+            results[position] = service
     finally:
         shutil.rmtree(unpacked)
+    services = [results[position] for position in sorted(results)]      # back in the ZIP's order
 
     success = True
     url = None
@@ -562,6 +690,7 @@ def deploy_all_apps(job: dict, path: str, env: dict[str, str], step, progress: P
     reason = None
     missing_env = []
     next_steps = []
+    proposed_fix = None
     for service in services:
         if not service["success"]:
             success = False
@@ -569,12 +698,13 @@ def deploy_all_apps(job: dict, path: str, env: dict[str, str], step, progress: P
                 reason = service.get("reason")   # the first app that failed explains it
                 missing_env = service.get("missing_env", [])
                 next_steps = service.get("next_steps", [])
+                proposed_fix = service.get("proposed_fix")
         if url is None:
             url = service["url"]
         logs = logs + "== " + service["folder"] + " ==\n" + service["logs"] + "\n"
     if success:
         step("Live")
-    return {"success": success, "url": url, "logs": logs, "reason": reason, "services": services, "missing_env": missing_env, "next_steps": next_steps}
+    return {"success": success, "url": url, "logs": logs, "reason": reason, "services": services, "missing_env": missing_env, "next_steps": next_steps, "proposed_fix": proposed_fix}
 
 
 def main() -> None:

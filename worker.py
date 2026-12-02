@@ -20,6 +20,7 @@ from vibe_agent.fixer.loop import fix_and_rebuild
 from vibe_agent.builder.builder import find_build_folder
 from vibe_agent.builder.builder import container_logs, is_running, remove_container
 from vibe_agent.builder.builder import finish_one_request
+from vibe_agent.builder.data_import import find_database_export, import_into_laravel, is_managed_database
 from vibe_agent.builder.database import run_laravel_migrations
 from vibe_agent.connect import add_api_proxy, find_api_variable, find_pair
 from vibe_agent.fixer.propose import apply_approved_fixes, find_early_output, propose_code_fix, to_proposal
@@ -390,15 +391,35 @@ def create_database(project_id: int | None, env: dict[str, str], progress: Progr
 
 
 # NEW (managed databases): the "database" stage. Creates a Laravel app's tables. Other apps pass straight through
-def set_up_database(framework: str, container_id: str, env: dict[str, str], progress: Progress) -> dict:
+def set_up_database(framework: str, container_id: str, env: dict[str, str], progress: Progress, app_folder: str | None = None) -> dict:
     if not has_database(env):
         progress.log("No database to set up")
         return {"ok": True, "logs": ""}
     if framework != "laravel":
         progress.log("Automatic migrations aren't available for this kind of app yet")
         return {"ok": True, "logs": ""}
+    import_data_export(container_id, env, progress, app_folder)
     progress.log("Creating your app's tables")
     return run_laravel_migrations(container_id, progress.log)
+
+
+# a database we created starts empty, but the app's pages may expect data (categories, products...).
+# If the ZIP has a .sql export, load it once, before the migrations. A database with data is never touched
+def import_data_export(container_id: str, env: dict[str, str], progress: Progress, app_folder: str | None) -> None:
+    if app_folder is None or not is_managed_database(env):
+        return
+    export_path = find_database_export(app_folder)
+    if export_path is None:
+        return
+    name = os.path.relpath(export_path, app_folder)
+    progress.log("Found your data export " + name)
+    answer = import_into_laravel(container_id, export_path)
+    if answer["status"] == "imported":
+        progress.log("Loaded your data from " + name, "success")
+    elif answer["status"] == "has_data":
+        progress.log("Your database already has data, so " + name + " wasn't loaded")
+    else:
+        progress.log("We couldn't load " + name + ": " + answer["message"] + ". Your app will start with an empty database.", "warn")
 
 
 # the app is running: do its pages work? None = yes, as far as we can tell.
@@ -559,7 +580,7 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
     step("Setting up your database")
     progress.set_stage("database")
     container_id = run_result["container_id"]
-    database_result = set_up_database(plan["plan"].framework, container_id, env, progress)
+    database_result = set_up_database(plan["plan"].framework, container_id, env, progress, app_folder)
     if not database_result["ok"]:
         reason, next_steps = MIGRATION_REASON, MIGRATION_STEPS
         logs = result["logs"] + "\n== migrations ==\n" + database_result["logs"]

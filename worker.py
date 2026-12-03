@@ -22,6 +22,7 @@ from vibe_agent.builder.builder import container_logs, is_running, remove_contai
 from vibe_agent.builder.builder import finish_one_request
 from vibe_agent.builder.data_import import find_database_export, import_into_laravel, is_managed_database
 from vibe_agent.builder.database import run_laravel_migrations
+from vibe_agent.builder.routes import publish
 from vibe_agent.connect import add_api_proxy, find_api_variable, find_pair
 from vibe_agent.fixer.propose import apply_approved_fixes, find_early_output, propose_code_fix, to_proposal
 from vibe_agent.generator.planner import detect_framework
@@ -644,6 +645,19 @@ def plan_connection(unpacked: str, manifests: list[Manifest], env: dict[str, str
     return frontend, backend, variable
 
 
+def give_public_address(service: dict, subdomain: str | None, position: int, main: int, progress: Progress) -> None:
+    # on the server: swaps the app's local address for https://<subdomain>.<our domain>
+    if not subdomain:
+        return
+    name = subdomain if position == main else subdomain + "--" + str(position + 1)
+    result = publish(name, service["url"])
+    if result["url"] is not None:
+        service["url"] = result["url"]
+    elif result["error"] is not None:
+        print("   publish failed:", result["error"])
+        progress.log("Your app is running, but we couldn't give it its public address yet", "warn")
+
+
 def deploy_all_apps(job: dict, path: str, env: dict[str, str], step, progress: Progress) -> dict:
     progress.set_stage("source")
     progress.log("Reading your ZIP")
@@ -673,9 +687,11 @@ def deploy_all_apps(job: dict, path: str, env: dict[str, str], step, progress: P
             return {"success": False, "url": None, "logs": "approved fix failed: " + fix_error, "reason": FIX_FAILED_REASON, "next_steps": FIX_FAILED_STEPS, "services": []}
 
         order = list(range(len(manifests)))
+        main = 0             # the app that gets the project's own address. The others get <subdomain>--<number>
         frontend, backend, variable = plan_connection(unpacked, manifests, env, progress)
         if variable is not None:
             order = [backend, frontend]
+            main = frontend
             # a new name every time, so a retry never reaches an older copy of the backend
             backend_name = "deployment-" + str(job["deployment_id"]) + "-api-" + secrets.token_hex(4)
 
@@ -697,6 +713,7 @@ def deploy_all_apps(job: dict, path: str, env: dict[str, str], step, progress: P
                 }
             service = deploy_one_app(unpacked, manifest, tag, env, step, progress, job.get("project_id"), **options)
             if service["success"]:
+                give_public_address(service, job.get("subdomain"), position, main, progress)
                 progress.log((manifest.folder or "Your app") + " is running at " + service["url"], "success")
             else:
                 progress.log(service.get("reason") or "This app could not be deployed.", "error")
@@ -712,6 +729,7 @@ def deploy_all_apps(job: dict, path: str, env: dict[str, str], step, progress: P
     missing_env = []
     next_steps = []
     proposed_fix = None
+    main_url = results.get(main, {}).get("url") if results.get(main, {}).get("success") else None
     for service in services:
         if not service["success"]:
             success = False
@@ -721,7 +739,7 @@ def deploy_all_apps(job: dict, path: str, env: dict[str, str], step, progress: P
                 next_steps = service.get("next_steps", [])
                 proposed_fix = service.get("proposed_fix")
         if url is None:
-            url = service["url"]
+            url = main_url or service["url"]
         logs = logs + "== " + service["folder"] + " ==\n" + service["logs"] + "\n"
     if success:
         step("Live")

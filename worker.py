@@ -188,6 +188,9 @@ MIGRATION_STEPS = ["Read the red lines in the output", "Fix the migration and up
 EARLY_OUTPUT_REASON = "Your app started, but its pages don't work: {file} (line {line}) prints something before Laravel can answer."
 FIX_FAILED_REASON = "We couldn't apply the change you approved, because it no longer matches your code."
 FIX_FAILED_STEPS = ["Make the change in your own project", "Upload the new ZIP"]
+# our side, not the user's code: the address still points at the version that was live before
+ADDRESS_REASON = "Your app built and started, but we couldn't connect it to its web address. This is on our side, not your code."
+ADDRESS_STEPS = ["Click Retry deployment"]
 MAX_STEPS = 3
 MAX_STEP_CHARACTERS = 70
 
@@ -645,17 +648,25 @@ def plan_connection(unpacked: str, manifests: list[Manifest], env: dict[str, str
     return frontend, backend, variable
 
 
-def give_public_address(service: dict, subdomain: str | None, position: int, main: int, progress: Progress) -> None:
-    # on the server: swaps the app's local address for https://<subdomain>.<our domain>
+def give_public_address(service: dict, subdomain: str | None, position: int, main: int, progress: Progress) -> dict:
+    # on the server: swaps the app's local address for https://<subdomain>.<our domain>.
+    # Returns the service, or a failed result when Caddy didn't take the new address
     if not subdomain:
-        return
+        return service
     name = subdomain if position == main else subdomain + "--" + str(position + 1)
     result = publish(name, service["url"])
     if result["url"] is not None:
         service["url"] = result["url"]
     elif result["error"] is not None:
+        # CHANGED: this used to be a warning on a live deployment. But the address still points at the
+        # previous version, and going live makes the API stop that version, so the site would go down.
+        # Failing keeps the previous version live and serving. This app isn't reachable, so it is removed
         print("   publish failed:", result["error"])
-        progress.log("Your app is running, but we couldn't give it its public address yet", "warn")
+        remove_container(service["container_id"])
+        return {"folder": service["folder"], "success": False, "url": None,
+                "logs": service["logs"] + "\n== public address ==\n" + result["error"],
+                "reason": ADDRESS_REASON, "next_steps": ADDRESS_STEPS}
+    return service
 
 
 def deploy_all_apps(job: dict, path: str, env: dict[str, str], step, progress: Progress) -> dict:
@@ -713,7 +724,8 @@ def deploy_all_apps(job: dict, path: str, env: dict[str, str], step, progress: P
                 }
             service = deploy_one_app(unpacked, manifest, tag, env, step, progress, job.get("project_id"), **options)
             if service["success"]:
-                give_public_address(service, job.get("subdomain"), position, main, progress)
+                service = give_public_address(service, job.get("subdomain"), position, main, progress)   # CHANGED: can fail now
+            if service["success"]:
                 progress.log((manifest.folder or "Your app") + " is running at " + service["url"], "success")
             else:
                 progress.log(service.get("reason") or "This app could not be deployed.", "error")

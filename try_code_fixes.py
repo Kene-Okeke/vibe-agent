@@ -124,7 +124,7 @@ ZIP = {
     "shop/backend/composer.json": '{"require": {"laravel/framework": "^12.0"}}',
     "shop/backend/artisan": "", "shop/backend/routes/api.php": "\n<?php",
 }
-def job(app_log="", approved=(), llm_fix=None, backend_starts=True, env=None, build_fix=None):
+def job(app_log="", approved=(), llm_fix=None, backend_starts=True, env=None, build_fix=None, subdomain=None, publish_fails=()):
     path = os.path.join(tempfile.mkdtemp(), "a.zip")
     with zipfile.ZipFile(path, "w") as z:
         for name, text in ZIP.items(): z.writestr(name, text)
@@ -146,11 +146,16 @@ def job(app_log="", approved=(), llm_fix=None, backend_starts=True, env=None, bu
     worker.is_running = lambda container_id: True
     worker.post = lambda path, body: (204, None)
     worker.ask_api = lambda path, body: None
+    def publish(name, url):   # Caddy: names in publish_fails don't get their address
+        seen.setdefault("published", []).append(name)
+        if name in publish_fails: return {"url": None, "error": "caddy reload failed"}
+        return {"url": "https://" + name + ".example.test", "error": None}
+    worker.publish = publish
     worker.fix_and_rebuild = lambda *a, **k: {"ok": False, "reason": "Code fix needs your approval", "fix": build_fix, "log": ""}
     llm(*[llm_fix or RuntimeError("no answer")] * 2)
     log = Log()
     all_env = {"APP_KEY": "x" * 10, "DATABASE_URL": "mysql://db", "DB_URL": "mysql://db", **(env or {})}
-    data = {"deployment_id": 7, "approved_fixes": list(approved)}
+    data = {"deployment_id": 7, "approved_fixes": list(approved), "subdomain": subdomain}
     return worker.deploy_all_apps(data, path, all_env, lambda t: None, log), seen, log
 
 outcome, seen, log = job()
@@ -178,6 +183,23 @@ check("no good suggestion -> clear reason and steps", (outcome["proposed_fix"], 
 outcome, seen, log = job(approved=[expected])
 check("approved -> built with the change, and live", (outcome["success"], seen["code"]), (True, "<?php"))
 check("the page says so", "Applied the change you approved to shop/backend/routes/api.php" in log.lines, True)
+
+print("--- the public address (Caddy replaced)")
+outcome, seen, log = job(subdomain="shop")
+check("both get an address: the frontend the project's, the backend --N", (outcome["success"], outcome["url"], sorted(seen["published"])),
+      (True, "https://shop.example.test", ["shop", "shop--" + str(in_zip_order.index("shop/backend/") + 1)]))
+outcome, seen, log = job(subdomain="shop", publish_fails=("shop",))
+check("the frontend's address fails -> not live, so the previous version stays up", (outcome["success"], outcome["reason"], outcome["next_steps"]),
+      (False, worker.ADDRESS_REASON, worker.ADDRESS_STEPS))
+front_result = [r for r in outcome["services"] if "frontend" in r["folder"]][0]
+check("its container is removed and it has no container id", (len(seen["removed"]), front_result.get("container_id"), front_result["success"]), (1, None, False))
+check("the page says why", worker.ADDRESS_REASON in log.lines, True)
+check("and why is in the logs", "caddy reload failed" in front_result["logs"], True)
+backend_name = "shop--" + str(in_zip_order.index("shop/backend/") + 1)
+outcome, seen, log = job(subdomain="shop", publish_fails=(backend_name,))
+check("the backend's address fails -> not live, and the frontend is skipped", (outcome["success"], outcome["reason"], len(seen["built"])), (False, worker.ADDRESS_REASON, 1))
+outcome, seen, log = job()
+check("no subdomain (local) -> no address asked for, still live", (outcome["success"], seen.get("published")), (True, None))
 for name, wrong in [("doesn't fit", fix("nope", "x", folder="shop/backend/")), ("is for another app", fix(folder="other/"))]:
     outcome, seen, log = job(approved=[wrong])
     check("an approved change that " + name + " -> stops before building", (outcome["reason"], seen["built"]), (worker.FIX_FAILED_REASON, []))

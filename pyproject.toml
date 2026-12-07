@@ -1,7 +1,7 @@
 [project]
 name = "vibe-agent"
 version = "0.1.0"
-description = "Add your description here"
+description = "The open-source build worker behind Vibe Deploy (vibedeploy.org): one-click deployment for apps built with AI"
 readme = "README.md"
 authors = [
     { name = "Okeke kenechukwu Mcdavid", email = "keneokeke4@gmail.com" }

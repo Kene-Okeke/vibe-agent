@@ -28,6 +28,7 @@ CADDYFILE = [
     "reverse_proxy {$VIBE_API_UPSTREAM}",
     "}",
     "handle {",
+    "try_files {path} /index.html",     # NEW: refreshing /login gets the app, not a 404 (see render.SPA_CADDYFILE)
     "file_server",
     "}",
     "}",

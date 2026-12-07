@@ -39,8 +39,26 @@ EXPOSE {plan.port}
 CMD {cmd}
 """
 
+# NEW: a Vite app is usually a single-page app (React Router and the like): /login or /dashboard
+# only exist inside index.html. Caddy's default config answers them with 404 when the page is
+# opened or refreshed, so any path that isn't a real file gets index.html instead
+SPA_CADDYFILE = [
+    ":80 {",
+    "root * /usr/share/caddy",
+    "try_files {path} /index.html",
+    "file_server",
+    "}",
+]
+
+
+def write_caddyfile_line(lines: list[str]) -> str:
+    # one RUN line that writes the Caddyfile inside the image
+    quoted = " ".join("'" + line + "'" for line in lines)
+    return "RUN printf '%s\\n' " + quoted + " > /etc/caddy/Caddyfile\n"
+
+
 def render_vite(plan: BuildPlan) -> str:
-    # stage 1 builds with Node; sstage 2 ships only the built files with Caddy
+    # stage 1 builds with Node; stage 2 ships only the built files with Caddy
     return f"""FROM {node_base_image(plan)} AS build
 WORKDIR /app
 COPY . .
@@ -49,7 +67,7 @@ RUN {plan.build_command}
 
 FROM caddy:2-alpine
 COPY --from=build /app/{plan.output_dir} /usr/share/caddy
-EXPOSE {plan.port}
+{write_caddyfile_line(SPA_CADDYFILE)}EXPOSE {plan.port}
 """
 
 def render_fastapi(plan: BuildPlan) -> str:

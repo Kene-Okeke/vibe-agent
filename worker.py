@@ -174,6 +174,10 @@ def approve_code_fix(fix) -> bool:
     return False
 
 
+# NEW: variables the browser code reads, so they must be there when the app is built:
+# VITE_ for Vite apps, NEXT_PUBLIC_ for Next.js. Both are public by design
+BROWSER_PREFIXES = ("VITE_", "NEXT_PUBLIC_")
+
 # what the user can do about each failure: 1 to 3 short steps, shown under "Suggested next steps"
 UNSUPPORTED_STEPS = ["Check your app is React, Vite, static, Node, FastAPI or Flask", "Upload the ZIP again"]
 NO_APP_STEPS = ["Open your ZIP and check your project files are inside", "Upload the ZIP again"]
@@ -484,11 +488,11 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
         progress.log(warning, "warn")
 
     # the user's variables. servers read all of them when they start (runtime_env).
-    # Vite only puts VITE_ names in the browser bundle, so only those go in at build time,
-    # which keeps server secrets out of the image
+    # CHANGED: Vite puts VITE_ names in the browser bundle, and Next.js NEXT_PUBLIC_ names, both at
+    # build time. Only those go in at build time, which keeps server secrets out of the image
     browser_env = {}
     for name, value in env.items():
-        if name.startswith("VITE_"):
+        if name.startswith(BROWSER_PREFIXES):
             browser_env[name] = value
     connect_env = {}
     if connect is not None:

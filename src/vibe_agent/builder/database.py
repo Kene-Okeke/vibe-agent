@@ -19,3 +19,12 @@ def run_laravel_migrations(container_id: str, on_line, timeout_seconds: int = MI
     if logs != result["logs"]:
         on_line(logs.splitlines()[-1])
     return {"ok": result["ok"], "logs": logs}
+
+
+# NEW (non-Laravel databases): runs the app's own migration tool (Prisma, Alembic, Flask-Migrate) inside the running app
+def run_app_migrations(container_id: str, command: list[str], on_line, timeout_seconds: int = MIGRATION_TIMEOUT_SECONDS) -> dict:
+    result = build_image_streaming(["docker", "exec", container_id] + command, None, timeout_seconds, on_line)
+    logs = result["logs"].replace("Build took longer than", "Migrations took longer than")
+    if logs != result["logs"]:
+        on_line(logs.splitlines()[-1])
+    return {"ok": result["ok"], "logs": logs}

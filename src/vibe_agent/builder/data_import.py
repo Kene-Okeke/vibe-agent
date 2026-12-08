@@ -159,3 +159,74 @@ def import_into_laravel(container_id: str, export_path: str) -> dict:
     if last == "HAS_DATA":
         return {"status": "has_data", "message": ""}
     return {"status": "failed", "message": last.removeprefix("FAILED: ")[:300]}
+
+
+# NEW (non-Laravel databases): the same import for any app, through the mysql command line tool.
+# It runs in a short-lived container of the image our database server uses, so nothing is installed on the server.
+# The password goes in as MYSQL_PWD from the worker's own environment, so it never shows in the process list
+MYSQL_CLIENT_IMAGE = "mysql:8"
+
+
+def run_mysql(env: dict[str, str], sql: str, timeout_seconds: int = IMPORT_TIMEOUT_SECONDS) -> subprocess.CompletedProcess:
+    command = [
+        "docker", "run", "--rm", "-i", "-e", "MYSQL_PWD", MYSQL_CLIENT_IMAGE,
+        "mysql", "-h", env["DB_HOST"], "-P", env.get("DB_PORT") or "3306", "-u", env["DB_USERNAME"],
+        "--batch", "--skip-column-names", "--default-character-set=utf8mb4", env["DB_DATABASE"],
+    ]
+    return subprocess.run(command, input=sql, capture_output=True, text=True, timeout=timeout_seconds,
+                          env={**os.environ, "MYSQL_PWD": env.get("DB_PASSWORD", "")})
+
+
+def quoted(name: str) -> str:
+    return "`" + name.replace("`", "``") + "`"
+
+
+def drop_all_sql(tables: list[tuple[str, str]]) -> str:
+    lines = ["SET FOREIGN_KEY_CHECKS=0;"]
+    for name, kind in tables:
+        lines.append(("DROP VIEW " if kind == "VIEW" else "DROP TABLE ") + quoted(name) + ";")
+    return "\n".join(lines) + "\n"
+
+
+def import_with_mysql(env: dict[str, str], export_path: str) -> dict:
+    # {"status": "imported" | "has_data" | "failed", "message": text}, like import_into_laravel
+    with open(export_path, errors="replace") as file:
+        statements = usable_statements(file.read())
+    if statements is None:
+        return {"status": "failed", "message": "it uses DELIMITER (stored procedures), which we can't load yet"}
+    if not statements:
+        return {"status": "failed", "message": "it has no SQL statements"}
+    try:
+        listed = run_mysql(env, "SHOW FULL TABLES;")
+        if listed.returncode != 0:
+            return {"status": "failed", "message": last_error(listed)}
+        tables = [tuple(line.split("\t", 1)) for line in listed.stdout.splitlines() if "\t" in line]
+        if tables:
+            # one query for all tables: is there a row in any of them?
+            checks = " OR ".join("EXISTS(SELECT 1 FROM " + quoted(name) + ")" for name, kind in tables if kind != "VIEW") or "0"
+            answer = run_mysql(env, "SELECT " + checks + ";")
+            if answer.returncode != 0:
+                return {"status": "failed", "message": last_error(answer)}
+            if answer.stdout.strip() == "1":
+                return {"status": "has_data", "message": ""}
+            run_mysql(env, drop_all_sql(tables))      # only empty tables (the app may have made them as it started)
+        loaded = run_mysql(env, ";\n".join(statements) + ";\nSET FOREIGN_KEY_CHECKS=1;\n")
+        if loaded.returncode != 0:
+            message = last_error(loaded)
+            # back to empty, so the app can still make its own tables
+            now = run_mysql(env, "SHOW FULL TABLES;")
+            left = [tuple(line.split("\t", 1)) for line in now.stdout.splitlines() if "\t" in line]
+            if left:
+                run_mysql(env, drop_all_sql(left))
+            return {"status": "failed", "message": message}
+    except subprocess.TimeoutExpired:
+        return {"status": "failed", "message": "it took longer than " + str(IMPORT_TIMEOUT_SECONDS) + " seconds"}
+    except OSError as error:
+        return {"status": "failed", "message": "the import couldn't start (" + type(error).__name__ + ")"}
+    return {"status": "imported", "message": ""}
+
+
+def last_error(result: subprocess.CompletedProcess) -> str:
+    # mysql's own error line, e.g. "ERROR 1064 (42000) at line 3: You have an error in your SQL syntax..."
+    lines = [line for line in result.stderr.strip().splitlines() if "Using a password" not in line]
+    return (lines[-1] if lines else "no output")[:300]

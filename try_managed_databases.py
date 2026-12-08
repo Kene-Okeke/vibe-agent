@@ -169,7 +169,7 @@ check("a secret we can't make -> we ask for it", (outcome["missing_env"], len(se
 outcome, seen, log = deploy("vite", make_app(), {})
 check("not Laravel, no database: passes straight through", (outcome["success"], log.stages, "No database to set up" in log.lines, seen.calls), (True, ["build", "start", "database"], True, []))
 outcome, seen, log = deploy("fastapi", make_app(), {"DATABASE_URL": "postgres://x"})
-check("not Laravel, with a database: says so, and carries on", (outcome["success"], seen.migrated, any("aren't available" in t for t in log.lines)), (True, 0, True))
+check("not Laravel, with a database: ready, and carries on", (outcome["success"], seen.migrated, "Your database is ready" in log.lines), (True, 0, True))
 
 print("--- next steps")
 check("only database settings", worker.missing_env_steps(["DB_HOST", "DB_PASSWORD"]), ["Click Create a database for me", "Or use your own database"])

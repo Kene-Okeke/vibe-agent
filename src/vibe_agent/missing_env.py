@@ -9,6 +9,8 @@ Only variable NAMES are read here. Values from the user's .env are never read.
 import os
 import re
 
+from vibe_agent.app_database import app_database, has_own_database_settings
+
 NAME = r"[A-Z][A-Z0-9_]{2,}"          # DATABASE_URL, APP_KEY, ... (3+ characters, capitals)
 
 # Laravel apps whose .env.example uses one of these connect to a database server,
@@ -85,7 +87,9 @@ def laravel_connection(app_folder: str) -> str:
 # that has no database settings at all. A PostgreSQL or SQL Server app could break on MySQL, so we still ask
 def should_create_database(framework: str | None, app_folder: str, env: dict[str, str]) -> bool:
     if framework != "laravel":
-        return False
+        # CHANGED (non-Laravel databases): a Node or Python app written for MySQL gets one too.
+        # PostgreSQL and MongoDB apps don't: we only make MySQL databases
+        return app_database(framework, app_folder) == "mysql" and not has_own_database_settings(env)
     for name in DATABASE_SETTING_NAMES:
         if name == "DB_CONNECTION" and env.get(name, "").strip().lower() == "sqlite":
             continue                    # a SQLite file is never deployed, so this setting can't work here
@@ -108,6 +112,10 @@ def has_database(env: dict[str, str]) -> bool:
 
 def missing_before_build(framework: str | None, app_folder: str, env: dict[str, str]) -> list[str]:
     missing = []
+    # CHANGED (non-Laravel databases): a Node or Python MySQL app with no database at all (we couldn't make one)
+    # is asked for its link. The Deployment page offers "Create a database for me" for it
+    if framework != "laravel" and app_database(framework, app_folder) == "mysql" and not has_own_database_settings(env):
+        missing.append("DATABASE_URL")
     if framework == "laravel":
         # without APP_KEY every page is a 500 error, but the app still "starts", so we check first
         if not is_set(env, "APP_KEY"):

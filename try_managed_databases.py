@@ -98,8 +98,9 @@ check("the database type stays readable", worker.redact("pdo_mysql on 3308", {"D
 print("--- whole deploys (Docker and the API replaced)")
 class Log:
     # stands in for Progress, and remembers what it was given
-    def __init__(self): self.stages = []; self.lines = []
+    def __init__(self): self.stages = []; self.lines = []; self.summaries = []
     def set_stage(self, stage): self.stages.append(stage)
+    def set_database(self, summary): self.summaries.append(summary)
     def log(self, text, level=None): self.lines.append(text)
     def flush(self): pass
 
@@ -138,7 +139,8 @@ check("plain Laravel deploys with nothing asked", (outcome["success"], outcome.g
 check("it starts with APP_KEY and the database settings", "APP_KEY" in seen.envs[0] and all(seen.envs[0][n] == v for n, v in MANAGED.items()), True)
 check("stages are in order", log.stages, ["build", "start", "database"])
 check("migrates once", seen.migrated, 1)
-check("the page says what we made", [t for t in log.lines if "for you" in t], ["Generated APP_KEY for you", "Created a database for you"])
+check("the page says what we made", [t for t in log.lines if "for you" in t], ["Generated APP_KEY for you", "Creating a MySQL database for you", "Created a database for you"])
+check("the database step says what happened", log.summaries, ["MySQL · created for you", "MySQL · created for you · tables created"])
 check("but never the values", any(v in " ".join(log.lines) for v in ["secret-pass", "generated-APP_KEY", "mysql://x"]), False)
 
 outcome, seen, log = deploy("laravel", make_app("DB_CONNECTION=sqlite"), {})

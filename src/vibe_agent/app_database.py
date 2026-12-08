@@ -115,27 +115,35 @@ def database_from_url(url: str) -> str | None:
 
 def app_database(framework: str | None, app_folder: str) -> str | None:
     """The database a Node or Python app is written for: "mysql", "postgres", "mongodb", or None (none, SQLite, or not sure)."""
+    return database_evidence(framework, app_folder)[0]
+
+
+# CHANGED (database summary): also says where we saw it, so the Deployment page can show "found mysql2"
+def database_evidence(framework: str | None, app_folder: str) -> tuple[str | None, str | None]:
+    """(database, where we saw it), e.g. ("mysql", "the mysql2 package"). (None, None) when there is none or we aren't sure."""
     if framework in NO_DATABASE_FRAMEWORKS or framework == "laravel":
-        return None
+        return None, None
 
     # 1. Prisma says it in its schema
     match = re.search(r"datasource\s+\w+\s*\{[^}]*?provider\s*=\s*\"(\w+)\"", prisma_schema(app_folder))
     if match:
-        return PRISMA_PROVIDERS.get(match.group(1).lower())
+        found = PRISMA_PROVIDERS.get(match.group(1).lower())
+        return found, "your Prisma schema" if found else None
 
     # 2. the example link in .env.example (mysql://..., postgresql://...)
     example = env_example(app_folder)
     for name in URL_NAMES:
         found = database_from_url(example.get(name, ""))
         if found:
-            return found
+            return found, name + " in .env.example"
 
     # 3. the database driver the app installs. Two kinds of database = not sure, so we don't guess
-    found = {NODE_DRIVERS[name] for name in node_packages(app_folder) if name in NODE_DRIVERS}
-    found |= {PYTHON_DRIVERS[name] for name in python_packages(app_folder) if name in PYTHON_DRIVERS}
-    if len(found) == 1:
-        return found.pop()
-    return None
+    packages = {name: NODE_DRIVERS[name] for name in node_packages(app_folder) if name in NODE_DRIVERS}
+    packages.update({name: PYTHON_DRIVERS[name] for name in python_packages(app_folder) if name in PYTHON_DRIVERS})
+    if len(set(packages.values())) == 1:
+        name = sorted(packages)[0]
+        return packages[name], "the " + name + " package"
+    return None, None
 
 
 def has_own_database_settings(env: dict[str, str]) -> bool:

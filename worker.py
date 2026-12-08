@@ -22,13 +22,13 @@ from vibe_agent.builder.builder import container_logs, is_running, remove_contai
 from vibe_agent.builder.builder import finish_one_request
 from vibe_agent.builder.data_import import find_database_export, import_into_laravel, import_with_mysql, is_managed_database
 from vibe_agent.builder.database import run_app_migrations, run_laravel_migrations
-from vibe_agent.app_database import app_database, has_own_database_settings, migration_command, runtime_names
+from vibe_agent.app_database import app_database, database_evidence, has_own_database_settings, migration_command, runtime_names
 from vibe_agent.builder.routes import publish
 from vibe_agent.connect import add_api_proxy, find_api_variable, find_pair
 from vibe_agent.fixer.propose import apply_approved_fixes, find_early_output, propose_code_fix, to_proposal
 from vibe_agent.generator.planner import detect_framework
 from vibe_agent.missing_env import missing_before_build, missing_from_crash, read_env_example, local_address_warnings
-from vibe_agent.missing_env import DATABASE_SETTING_NAMES, has_database, should_create_database
+from vibe_agent.missing_env import DATABASE_SETTING_NAMES, has_database, laravel_connection, should_create_database
 
 load_dotenv()
 API_URL = os.environ["API_URL"]
@@ -104,6 +104,18 @@ class Progress:
         self.buffer.append({"stage": self.stage, "level": level, "text": redact(text, self.env)})
         if len(self.buffer) >= 400 or time.time() - self.last_sent > 1:
             self.flush()
+
+    # NEW (database summary): one short line for the "Setting up database" step, e.g. "MySQL · created for you"
+    # In a ZIP with several apps, "No database needed" for the frontend never hides the backend's line
+    def set_database(self, summary: str) -> None:
+        if summary == NO_DATABASE_SUMMARY and getattr(self, "database_shown", False):
+            return
+        if summary == getattr(self, "database_last", None):
+            return                      # already on the page
+        self.database_last = summary
+        self.database_shown = summary != NO_DATABASE_SUMMARY
+        self.flush()
+        self.send({"database_summary": redact(summary, self.env)[:120]})
 
     def flush(self) -> None:
         if self.buffer:
@@ -191,6 +203,52 @@ OTHER_DATABASES = {
     "postgres": "Your app uses PostgreSQL. We can only create MySQL databases for now, so add DATABASE_URL from a hosted PostgreSQL database (for example Neon or Supabase).",
     "mongodb": "Your app uses MongoDB. We can't create MongoDB databases, so add your connection link (for example from MongoDB Atlas) as the variable your app reads.",
 }
+
+# NEW (database summary): plain names for the database types
+DATABASE_NAMES = {"mysql": "MySQL", "mariadb": "MySQL", "postgres": "PostgreSQL", "pgsql": "PostgreSQL",
+                  "mongodb": "MongoDB", "sqlsrv": "SQL Server", "sqlite": "SQLite"}
+
+
+# NEW (database summary): before the build, say what we found and what we're doing about it.
+# Returns the start of the step's summary line ("MySQL · created for you"), or None when the app needs no database
+def check_database(framework: str, app_folder: str, env: dict[str, str], progress: Progress, project_id: int | None) -> str | None:
+    progress.log("Checking whether your app needs a database")
+    if framework == "laravel":
+        engine, evidence = laravel_connection(app_folder), "your Laravel settings"
+    else:
+        engine, evidence = database_evidence(framework, app_folder)
+    name = DATABASE_NAMES.get(engine or "", "Database")
+
+    if should_create_database(framework, app_folder, env):
+        progress.log("Your app uses " + name + " (found in " + evidence + ")" if engine and engine != "sqlite" else "Your app needs a database")
+        progress.log("Creating a MySQL database for you")
+        made = create_database(project_id, env, progress)
+        return "MySQL · created for you" if made else "MySQL · couldn't create one"
+    if is_managed_database(env):
+        progress.log("Using the database we made for you", "success")
+        return "MySQL · made by vibe-deploy"
+    if has_database(env) or has_own_database_settings(env):
+        progress.log("Using your own database")
+        return "Your own database"
+    if engine in OTHER_DATABASES or engine in {"pgsql", "sqlsrv"}:
+        progress.log("Your app uses " + name + " (found in " + evidence + ")")
+        return name + " · add your connection details"
+    if engine == "sqlite":
+        progress.log("Your app keeps its data in a SQLite file inside the app")
+        return "SQLite file inside your app"
+    progress.log("No database needed")
+    return None
+
+
+# NEW (database summary): "MySQL · created for you" + ["data loaded from schema.sql", "tables created"]
+NO_DATABASE_SUMMARY = "No database needed"
+
+
+def database_summary(start: str | None, notes: list[str]) -> str:
+    if start is None:
+        return NO_DATABASE_SUMMARY
+    return " · ".join([start] + notes)
+
 
 # NEW (managed databases): what the user sees when their tables couldn't be created
 MIGRATION_REASON = "Your database migrations failed. See the output below."
@@ -401,29 +459,36 @@ def create_database(project_id: int | None, env: dict[str, str], progress: Progr
         progress.log("We couldn't create a database automatically.", "warn")
         return False
     env.update(answer["env"])
-    progress.log("Created a database for you" if answer["created"] else "Using your existing database", "success")
+    progress.log("Created a database for you" if answer["created"] else "Using the database we made for you", "success")
     return True
 
 
 # NEW (managed databases): the "database" stage. Creates the app's tables
-def set_up_database(framework: str, container_id: str, env: dict[str, str], progress: Progress, app_folder: str | None = None) -> dict:
+# CHANGED (database summary): notes collects what happened ("tables created"...), for the step's summary line
+def set_up_database(framework: str, container_id: str, env: dict[str, str], progress: Progress, app_folder: str | None = None,
+                    notes: list[str] | None = None) -> dict:
+    notes = notes if notes is not None else []
     if not has_database(env):
         progress.log("No database to set up")
         return {"ok": True, "logs": ""}
     if framework != "laravel":
-        return set_up_other_database(framework, container_id, env, progress, app_folder)
-    import_data_export(container_id, env, progress, app_folder)
+        return set_up_other_database(framework, container_id, env, progress, app_folder, notes)
+    import_data_export(container_id, env, progress, app_folder, notes=notes)
     progress.log("Creating your app's tables")
-    return run_laravel_migrations(container_id, progress.log)
+    result = run_laravel_migrations(container_id, progress.log)
+    notes.append("tables created" if result["ok"] else "tables failed")
+    return result
 
 
 # NEW (non-Laravel databases): Node and Python apps. An app with a migration tool (Prisma, Alembic, Flask-Migrate)
 # makes its own tables with it. Any other app gets its .sql file loaded, if the ZIP has one and the database is ours
-def set_up_other_database(framework: str, container_id: str, env: dict[str, str], progress: Progress, app_folder: str | None) -> dict:
+def set_up_other_database(framework: str, container_id: str, env: dict[str, str], progress: Progress, app_folder: str | None,
+                          notes: list[str] | None = None) -> dict:
+    notes = notes if notes is not None else []
     command = migration_command(framework, app_folder) if app_folder else None
     if command is None:
         if app_folder is not None and is_managed_database(env) and find_database_export(app_folder) is not None:
-            import_data_export(container_id, env, progress, app_folder, framework)
+            import_data_export(container_id, env, progress, app_folder, framework, notes)
         else:
             progress.log("Your database is ready")
         return {"ok": True, "logs": ""}
@@ -433,12 +498,15 @@ def set_up_other_database(framework: str, container_id: str, env: dict[str, str]
     if not result["ok"] and re.search(r"could not determine executable|executable file not found|command not found", result["logs"]):
         progress.log("We couldn't run " + command[0 if command[0] != "npx" else 2] + " in your app, so its tables weren't created automatically.", "warn")
         return {"ok": True, "logs": result["logs"]}
+    notes.append("tables created" if result["ok"] else "tables failed")
     return result
 
 
 # a database we created starts empty, but the app's pages may expect data (categories, products...).
 # If the ZIP has a .sql export, load it once, before the migrations. A database with data is never touched
-def import_data_export(container_id: str, env: dict[str, str], progress: Progress, app_folder: str | None, framework: str = "laravel") -> None:
+def import_data_export(container_id: str, env: dict[str, str], progress: Progress, app_folder: str | None, framework: str = "laravel",
+                       notes: list[str] | None = None) -> None:
+    notes = notes if notes is not None else []
     if app_folder is None or not is_managed_database(env):
         return
     export_path = find_database_export(app_folder)
@@ -453,6 +521,7 @@ def import_data_export(container_id: str, env: dict[str, str], progress: Progres
         answer = import_with_mysql(env, export_path)
     if answer["status"] == "imported":
         progress.log("Loaded your data from " + name, "success")
+        notes.append("data loaded from " + os.path.basename(name))
     elif answer["status"] == "has_data":
         progress.log("Your database already has data, so " + name + " wasn't loaded")
     else:
@@ -506,8 +575,9 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
     # CHANGED (managed databases): first fill in what we can make ourselves, so we only ask for the rest
     if plan["plan"].framework == "laravel":
         ensure_secrets(project_id, ["APP_KEY"], env, progress)
-    if should_create_database(plan["plan"].framework, app_folder, env):
-        create_database(project_id, env, progress)
+    # CHANGED (database summary): says what it found and did, and starts the step's summary line
+    database_start = check_database(plan["plan"].framework, app_folder, env, progress, project_id)
+    progress.set_database(database_summary(database_start, []))
     # NEW (non-Laravel databases): we only make MySQL, so say what to do for the others
     engine = app_database(plan["plan"].framework, app_folder)
     if engine in OTHER_DATABASES and not has_own_database_settings(env):
@@ -625,7 +695,9 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
     step("Setting up your database")
     progress.set_stage("database")
     container_id = run_result["container_id"]
-    database_result = set_up_database(plan["plan"].framework, container_id, env, progress, app_folder)
+    database_notes = []
+    database_result = set_up_database(plan["plan"].framework, container_id, env, progress, app_folder, database_notes)
+    progress.set_database(database_summary(database_start, database_notes))
     if not database_result["ok"]:
         reason, next_steps = MIGRATION_REASON, MIGRATION_STEPS
         logs = result["logs"] + "\n== migrations ==\n" + database_result["logs"]

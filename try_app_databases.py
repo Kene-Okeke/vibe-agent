@@ -89,8 +89,9 @@ check("plain mysql2 -> None", migration_command("node-server", node("express", "
 
 print("--- whole deploys (Docker and the API replaced)")
 class Log:
-    def __init__(self): self.stages = []; self.lines = []
+    def __init__(self): self.stages = []; self.lines = []; self.summaries = []
     def set_stage(self, stage): self.stages.append(stage)
+    def set_database(self, summary): self.summaries.append(summary)
     def log(self, text, level=None): self.lines.append(text)
     def flush(self): pass
 
@@ -150,6 +151,34 @@ check("couldn't make one -> we ask for DATABASE_URL", (outcome["success"], outco
 outcome, seen, log = deploy("vite", node("vite", "react"), {})
 check("a frontend: nothing about databases", (outcome["success"], seen.calls[:1], "No database to set up" in log.lines), (True, [], True))
 
+print("--- what the Deployment page says about the database")
+outcome, seen, log = deploy("node-server", node("express", "mysql2", extra={"schema.sql": "CREATE TABLE users (id int);"}), {})
+check("found it, and where", "Your app uses MySQL (found in the mysql2 package)" in log.lines, True)
+check("summary: before the build, then after", log.summaries, ["MySQL · created for you", "MySQL · created for you · data loaded from schema.sql"])
+outcome, seen, log = deploy("next", node("next", "@prisma/client", dev=["prisma"], extra={"prisma/schema.prisma": prisma("mysql")}), {})
+check("Prisma: found in the schema, tables created", ("Your app uses MySQL (found in your Prisma schema)" in log.lines, log.summaries[-1]), (True, "MySQL · created for you · tables created"))
+outcome, seen, log = deploy("node-server", node("express", "mysql2"), dict(API_MANAGED))
+check("second deploy: the database we made", (log.summaries[-1], "Using the database we made for you" in log.lines), ("MySQL · made by vibe-deploy", True))
+outcome, seen, log = deploy("node-server", node("express", "pg"), {"DATABASE_URL": "postgresql://neon"})
+check("their own database", log.summaries[-1], "Your own database")
+outcome, seen, log = deploy("node-server", node("express", "pg"), {})
+check("PostgreSQL with no link", log.summaries[-1], "PostgreSQL · add your connection details")
+outcome, seen, log = deploy("vite", node("vite"), {})
+check("a frontend", (set(log.summaries), "No database needed" in log.lines), ({"No database needed"}, True))
+outcome, seen, log = deploy("node-server", node("express", "mysql2"), {}, api_ok=False)
+check("couldn't make one", log.summaries, ["MySQL · couldn't create one"])
+check("the summary never shows a password", any("pw" in summary for summary in worker.database_summary("MySQL · created for you", ["tables created"])), False)
+
+print("--- several apps: the frontend never hides the backend's line")
+sent = []
+progress = worker.Progress(1, {})
+progress.send = lambda body: sent.append(body.get("database_summary"))
+progress.set_database("MySQL · created for you")
+progress.set_database("No database needed")
+check("only the backend's line is sent", [s for s in sent if s], ["MySQL · created for you"])
+progress.set_database("MySQL · created for you")
+check("the same line twice is sent once", [s for s in sent if s], ["MySQL · created for you"])
+
 print("--- loading a .sql file with the mysql tool")
 port = os.environ.get("TEST_MYSQL_PORT")
 if port is None:
@@ -167,7 +196,7 @@ else:
     data_import.subprocess.run = local_run
     def sql(text):
         return real_run(["mysql", "-h127.0.0.1", "-P" + port, "-uproj_5_abcdef12", "-ppw123456", "-N", "-B", "proj_5_abcdef12"], input=text, capture_output=True, text=True).stdout.strip()
-    sql("SET FOREIGN_KEY_CHECKS=0; DROP TABLE IF EXISTS orders; DROP TABLE IF EXISTS users; DROP TABLE IF EXISTS broken;")
+    sql("SET FOREIGN_KEY_CHECKS=0; DROP TABLE IF EXISTS orders; DROP TABLE IF EXISTS users; DROP TABLE IF EXISTS broken; DROP TABLE IF EXISTS notes;")
 
     export = make_app({"schema.sql": "-- my app\nCREATE TABLE users (id int primary key, name varchar(20));\nCREATE TABLE orders (id int, user_id int, FOREIGN KEY (user_id) REFERENCES users(id));\nINSERT INTO users VALUES (1, 'a;b'), (2, 'it''s');\nINSERT INTO orders VALUES (1, 1);\n"})
     check("empty database -> imported", data_import.import_with_mysql(DATABASE, os.path.join(export, "schema.sql")), {"status": "imported", "message": ""})

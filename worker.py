@@ -29,6 +29,8 @@ from vibe_agent.fixer.propose import apply_approved_fixes, find_early_output, pr
 from vibe_agent.generator.planner import detect_framework
 from vibe_agent.missing_env import missing_before_build, missing_from_crash, read_env_example, local_address_warnings
 from vibe_agent.missing_env import DATABASE_SETTING_NAMES, has_database, laravel_connection, should_create_database
+from vibe_agent.script_check import looks_like_script   # NEW (script check)
+from vibe_agent.llm import ask_llm
 
 load_dotenv()
 API_URL = os.environ["API_URL"]
@@ -149,6 +151,8 @@ NO_ANSWER_REASON = "Your app started but didn't answer on port {port}. Check tha
 TOO_MANY_FILES_REASON = "Your ZIP has more than 2000 files. Zip only your project's own files and try again."
 MISSING_ENV_REASON = "Your app needs settings it doesn't have yet: {names}. Add them and deploy again."
 TOO_BIG_REASON = "Your ZIP is over 200 MB when unzipped. Remove large files like videos or datasets and try again."
+# NEW (script check): every app in the ZIP turned out to be a script that runs once, not a website
+ONLY_SCRIPTS_STEPS = ["Check your ZIP has the website or API you want online", "Upload the new ZIP"]
 
 # auto-fix: when a build fails, Kene's fix loop asks the LLM what went wrong and rebuilds (up to 3 times).
 # AUTO_FIX=off turns it off. It also needs GEMINI_API_KEY in .env.
@@ -180,6 +184,11 @@ def can_auto_fix(unpacked: str, manifest: Manifest) -> bool:
     # so only use it when the app builds in its own folder (not from a workspace root)
     app_folder = os.path.normpath(os.path.join(unpacked, manifest.folder))
     return os.path.normpath(find_build_folder(unpacked, manifest)) == app_folder
+
+
+# NEW (script check): the LLM is asked only when auto-fix is on and there is a key
+def can_ask_llm() -> bool:
+    return AUTO_FIX and bool(os.getenv("GEMINI_API_KEY"))
 
 
 def approve_code_fix(fix) -> bool:
@@ -679,6 +688,15 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
         if missing:
             return missing_env_failure(manifest, missing, logs)
         reason, next_steps = explain(run_result["logs"])
+        # NEW (script check): it stopped by itself for no reason we know. If it is a script that runs once
+        # (not a web app), skip it instead of failing: deploying it could never work
+        if reason is None and not run_result.get("timed_out") and can_ask_llm():
+            script_reason = looks_like_script(app_folder, manifest.files, manifest.marker_files,
+                                              redact(run_result["logs"], env), ask_llm)
+            if script_reason is not None:
+                print("   skipped, not a web app:", script_reason)
+                return {"folder": manifest.folder, "success": False, "skipped": True, "url": None, "logs": logs,
+                        "reason": script_reason, "next_steps": ONLY_SCRIPTS_STEPS}
         if reason is None:
             reason, next_steps = CRASHED_REASON, CRASHED_STEPS
             if run_result.get("timed_out"):      # it's still running, it just never answered
@@ -836,6 +854,10 @@ def deploy_all_apps(job: dict, path: str, env: dict[str, str], step, progress: P
                     "connect": {"variable": variable, "upstream": backend_name + ":" + str(results[backend]["port"])},
                 }
             service = deploy_one_app(unpacked, manifest, tag, env, step, progress, job.get("project_id"), **options)
+            if service.get("skipped"):      # NEW (script check): not a web app, so it doesn't count as a failure
+                progress.log("Skipped " + (manifest.folder or "this folder") + ": " + service["reason"], "warn")
+                results[position] = service
+                continue
             if service["success"]:
                 service = give_public_address(service, job.get("subdomain"), position, main, progress)   # CHANGED: can fail now
             if service["success"]:
@@ -846,6 +868,14 @@ def deploy_all_apps(job: dict, path: str, env: dict[str, str], step, progress: P
     finally:
         shutil.rmtree(unpacked)
     services = [results[position] for position in sorted(results)]      # back in the ZIP's order
+    # NEW (script check): skipped scripts are left out. If nothing else was there, say so plainly
+    skipped = [service for service in services if service.get("skipped")]
+    services = [service for service in services if not service.get("skipped")]
+    if skipped and not services:
+        reason = skipped[0]["reason"] + " We host websites and APIs that keep running."
+        progress.log(reason, "error")
+        logs = "".join("== " + service["folder"] + " ==\n" + service["logs"] + "\n" for service in skipped)
+        return {"success": False, "url": None, "logs": logs, "reason": reason, "next_steps": ONLY_SCRIPTS_STEPS, "services": []}
 
     success = True
     url = None

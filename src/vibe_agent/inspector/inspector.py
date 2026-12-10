@@ -386,6 +386,69 @@ def read_marker_files( app: dict, path: str, markers: list[str] ) -> dict[str, s
     return marker_files
 
 
+# NEW (research scripts): a Python folder inside another app whose packages include no web framework is
+# scripts that run once and exit (data science, tools), not an app to keep running. Example: a Next.js app
+# with a research/ folder of numpy + scikit-learn scripts. Deploying it only ever fails, so it is left out
+WEB_PACKAGES = [
+    "flask", "fastapi", "django", "starlette", "uvicorn", "gunicorn", "hypercorn", "waitress",
+    "streamlit", "gradio", "dash", "panel", "chainlit", "nicegui", "reflex", "python-fasthtml",
+    "aiohttp", "sanic", "tornado", "bottle", "quart", "litestar", "falcon", "pyramid", "cherrypy",
+]
+
+
+def package_names(text: str) -> list[str]:
+    # "Flask>=3.0", "uvicorn[standard]", '"fastapi>=0.110",' -> flask, uvicorn, fastapi
+    names = []
+    for line in text.lower().splitlines():
+        line = line.strip().strip('",\'')
+        if not line or line.startswith(("#", "-")):   # comments and pip options like -r base.txt
+            continue
+        name = ""
+        for character in line:
+            if character.isalnum() or character in "-_.":
+                name += character
+            else:
+                break
+        if name:
+            names.append(name.replace("_", "-"))
+    return names
+
+
+def is_web_package(name: str) -> bool:
+    for web in WEB_PACKAGES:
+        # flask-cors, django-rest-framework... are web too
+        if name == web or name.startswith(web + "-"):
+            return True
+    return False
+
+
+def is_python_scripts(app: dict, path: str, names: list[str]) -> bool:
+    texts = []
+    with zipfile.ZipFile(path) as zip_file:
+        for marker in ["requirements.txt", "pyproject.toml", "Pipfile"]:
+            name = app["folder"] + marker
+            if name in names:
+                texts.append(zip_file.read(name).decode(errors="replace"))
+    for text in texts:
+        for name in package_names(text):
+            if is_web_package(name):
+                return False
+    return True
+
+
+def drop_python_scripts(apps: list[dict], path: str, names: list[str]) -> list[dict]:
+    result = []
+    for app in apps:
+        inside_another = False
+        for other in apps:
+            if other["folder"] != app["folder"] and app["folder"].startswith(other["folder"]):
+                inside_another = True
+        if app["app_type"] == "python" and inside_another and is_python_scripts(app, path, names):
+            continue
+        result.append(app)
+    return result
+
+
 def build_manifest( app: dict, path: str, names: list[str] ) -> Manifest:
 
     files = find_app_files(app, names)
@@ -410,6 +473,7 @@ def inspect( path: str ) -> list[Manifest]:
     packages = read_packages(path,names)
     libraries = find_libraries(packages)
     apps = find_apps(names, roots + libraries)
+    apps = drop_python_scripts(apps, path, names)   # NEW (research scripts)
     apps = add_lockfiles(apps, names)
     apps = add_monorepo_info(apps, roots, packages)
 

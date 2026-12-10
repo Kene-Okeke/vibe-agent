@@ -9,7 +9,7 @@ Only variable NAMES are read here. Values from the user's .env are never read.
 import os
 import re
 
-from vibe_agent.app_database import app_database, has_own_database_settings
+from vibe_agent.app_database import app_database, has_own_database_settings, needs_neon
 
 NAME = r"[A-Z][A-Z0-9_]{2,}"          # DATABASE_URL, APP_KEY, ... (3+ characters, capitals)
 
@@ -83,23 +83,36 @@ def laravel_connection(app_folder: str) -> str:
     return "sqlite"                     # what new Laravel apps use
 
 
-# NEW (managed databases): should we make a database without asking? Only for a Laravel app set up for MySQL
-# that has no database settings at all. A PostgreSQL or SQL Server app could break on MySQL, so we still ask
+# NEW (managed databases): should we make a database without asking?
+# CHANGED (managed Postgres): database_to_create below decides, and which kind
 def should_create_database(framework: str | None, app_folder: str, env: dict[str, str]) -> bool:
+    return database_to_create(framework, app_folder, env) is not None
+
+
+# NEW (managed Postgres): the kind of database to make without asking: "mysql", "postgres", or None (don't make one).
+# Only for an app with no database settings at all. SQL Server and MongoDB apps still bring their own
+def database_to_create(framework: str | None, app_folder: str, env: dict[str, str]) -> str | None:
     if framework != "laravel":
         # CHANGED (non-Laravel databases): a Node or Python app written for MySQL gets one too.
-        # PostgreSQL and MongoDB apps don't: we only make MySQL databases
-        return app_database(framework, app_folder) == "mysql" and not has_own_database_settings(env)
+        # CHANGED (managed Postgres): and one written for PostgreSQL, unless it can only talk to Neon
+        if has_own_database_settings(env):
+            return None
+        engine = app_database(framework, app_folder)
+        if engine == "postgres" and needs_neon(app_folder):
+            return None
+        return engine if engine in {"mysql", "postgres"} else None
     for name in DATABASE_SETTING_NAMES:
         if name == "DB_CONNECTION" and env.get(name, "").strip().lower() == "sqlite":
             continue                    # a SQLite file is never deployed, so this setting can't work here
         if is_set(env, name):
-            return False
+            return None
     connection = laravel_connection(app_folder)
     if connection in {"mysql", "mariadb"}:
-        return True
+        return "mysql"
+    if connection == "pgsql":
+        return "postgres"
     # a SQLite app with its own tables (products, orders...) needs a real database once deployed
-    return connection == "sqlite" and uses_own_tables(app_folder)
+    return "mysql" if connection == "sqlite" and uses_own_tables(app_folder) else None
 
 
 # NEW (managed databases): is this project connected to a database server? (SQLite is a file, not a server)
@@ -114,7 +127,9 @@ def missing_before_build(framework: str | None, app_folder: str, env: dict[str, 
     missing = []
     # CHANGED (non-Laravel databases): a Node or Python MySQL app with no database at all (we couldn't make one)
     # is asked for its link. The Deployment page offers "Create a database for me" for it
-    if framework != "laravel" and app_database(framework, app_folder) == "mysql" and not has_own_database_settings(env):
+    # CHANGED (managed Postgres): and a PostgreSQL app we could have made one for
+    if framework != "laravel" and app_database(framework, app_folder) in {"mysql", "postgres"} and not has_own_database_settings(env) \
+            and not needs_neon(app_folder):
         missing.append("DATABASE_URL")
     if framework == "laravel":
         # without APP_KEY every page is a 500 error, but the app still "starts", so we check first

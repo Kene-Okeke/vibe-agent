@@ -230,3 +230,81 @@ def last_error(result: subprocess.CompletedProcess) -> str:
     # mysql's own error line, e.g. "ERROR 1064 (42000) at line 3: You have an error in your SQL syntax..."
     lines = [line for line in result.stderr.strip().splitlines() if "Using a password" not in line]
     return (lines[-1] if lines else "no output")[:300]
+
+
+# NEW (managed Postgres): the same import into a PostgreSQL database we made, through psql in a short-lived
+# container of the image our PostgreSQL server uses. The password goes in as PGPASSWORD, like MYSQL_PWD above
+POSTGRES_CLIENT_IMAGE = "postgres:16"
+
+# lines from a pg_dump of another server (Neon, Supabase...) that name its own logins. They'd fail here,
+# and they aren't needed: the app's login owns everything it makes
+OTHER_SERVER_LINES = [
+    r"^\s*ALTER\s+.*\s+OWNER\s+TO\s+.*;\s*$",
+    r"^\s*(GRANT|REVOKE)\s+.*;\s*$",
+    r"^\s*COMMENT\s+ON\s+SCHEMA\s+.*;\s*$",
+    r"^\s*CREATE\s+SCHEMA\s+(IF\s+NOT\s+EXISTS\s+)?\"?public\"?\s*;\s*$",
+    r"^\s*\\(connect|c|restrict|unrestrict)\b.*$",
+    r"^\s*CREATE\s+DATABASE\s+.*;\s*$",
+]
+
+
+def postgres_script(text: str) -> str:
+    lines = [line for line in text.splitlines() if not any(re.match(pattern, line, re.IGNORECASE) for pattern in OTHER_SERVER_LINES)]
+    return "\n".join(lines) + "\n"
+
+
+def run_psql(env: dict[str, str], script: str, *options: str, timeout_seconds: int = IMPORT_TIMEOUT_SECONDS) -> subprocess.CompletedProcess:
+    command = [
+        "docker", "run", "--rm", "-i", "-e", "PGPASSWORD", POSTGRES_CLIENT_IMAGE,
+        "psql", "-h", env["DB_HOST"], "-p", env.get("DB_PORT") or "5432", "-U", env["DB_USERNAME"], "-d", env["DB_DATABASE"],
+        "--no-psqlrc", "-v", "ON_ERROR_STOP=1", "--quiet", "--tuples-only", "--no-align", *options,
+    ]
+    return subprocess.run(command, input=script, capture_output=True, text=True, timeout=timeout_seconds,
+                          env={**os.environ, "PGPASSWORD": env.get("DB_PASSWORD", "")})
+
+
+def postgres_tables(env: dict[str, str]) -> subprocess.CompletedProcess:
+    # the app's own tables (public schema), one per line
+    return run_psql(env, "SELECT quote_ident(tablename) FROM pg_tables WHERE schemaname = 'public' ORDER BY 1;\n")
+
+
+def import_with_psql(env: dict[str, str], export_path: str) -> dict:
+    # {"status": "imported" | "has_data" | "failed", "message": text}, like import_with_mysql
+    with open(export_path, errors="replace") as file:
+        script = postgres_script(file.read())
+    if not script.strip():
+        return {"status": "failed", "message": "it has no SQL statements"}
+    try:
+        listed = postgres_tables(env)
+        if listed.returncode != 0:
+            return {"status": "failed", "message": psql_error(listed)}
+        tables = [line for line in listed.stdout.splitlines() if line.strip()]
+        if tables:
+            checks = " OR ".join("EXISTS(SELECT 1 FROM " + name + ")" for name in tables)
+            answer = run_psql(env, "SELECT " + checks + ";\n")
+            if answer.returncode != 0:
+                return {"status": "failed", "message": psql_error(answer)}
+            if answer.stdout.strip() == "t":
+                return {"status": "has_data", "message": ""}
+        # nothing in it has data, so start from an empty schema: empty tables the app made as it started,
+        # and sequences or types left from before, would clash with the export's own
+        cleared = run_psql(env, "DROP SCHEMA IF EXISTS public CASCADE;\nCREATE SCHEMA public;\n")
+        if cleared.returncode != 0:
+            return {"status": "failed", "message": psql_error(cleared)}
+        # all or nothing: if one statement fails, nothing from the export is kept
+        loaded = run_psql(env, script, "--single-transaction")
+        if loaded.returncode != 0:
+            return {"status": "failed", "message": psql_error(loaded)}
+    except subprocess.TimeoutExpired:
+        return {"status": "failed", "message": "it took longer than " + str(IMPORT_TIMEOUT_SECONDS) + " seconds"}
+    except OSError as error:
+        return {"status": "failed", "message": "the import couldn't start (" + type(error).__name__ + ")"}
+    return {"status": "imported", "message": ""}
+
+
+def psql_error(result: subprocess.CompletedProcess) -> str:
+    # psql's own error line, e.g. "psql:<stdin>:12: ERROR:  syntax error at or near "AUTO_INCREMENT""
+    lines = [line for line in result.stderr.strip().splitlines() if "ERROR" in line or "FATAL" in line]
+    if not lines:
+        lines = result.stderr.strip().splitlines() or ["no output"]
+    return re.sub(r"^psql:<stdin>:", "line ", lines[0]).strip()[:300]

@@ -20,7 +20,7 @@ from vibe_agent.fixer.loop import fix_and_rebuild
 from vibe_agent.builder.builder import find_build_folder
 from vibe_agent.builder.builder import container_logs, is_running, remove_container
 from vibe_agent.builder.builder import finish_one_request
-from vibe_agent.builder.data_import import find_database_export, import_into_laravel, import_with_mysql, is_managed_database
+from vibe_agent.builder.data_import import find_database_export, import_into_laravel, import_with_mysql, import_with_psql, is_managed_database
 from vibe_agent.builder.database import run_app_migrations, run_laravel_migrations
 from vibe_agent.app_database import app_database, database_evidence, has_own_database_settings, migration_command, runtime_names
 from vibe_agent.builder.routes import publish
@@ -28,7 +28,7 @@ from vibe_agent.connect import add_api_proxy, find_api_variable, find_pair
 from vibe_agent.fixer.propose import apply_approved_fixes, find_early_output, propose_code_fix, to_proposal
 from vibe_agent.generator.planner import detect_framework
 from vibe_agent.missing_env import missing_before_build, missing_from_crash, read_env_example, local_address_warnings
-from vibe_agent.missing_env import DATABASE_SETTING_NAMES, has_database, laravel_connection, should_create_database
+from vibe_agent.missing_env import DATABASE_SETTING_NAMES, database_to_create, has_database, laravel_connection
 from vibe_agent.script_check import looks_like_script   # NEW (script check)
 from vibe_agent.llm import ask_llm
 
@@ -207,9 +207,10 @@ CRASHED_STEPS = ["Run your app on your computer to check it starts", "Upload the
 NO_ANSWER_STEPS = ["Check the output for errors or a slow startup", "Make your app listen on 0.0.0.0, not localhost", "Upload the fixed ZIP"]
 TOO_MANY_FILES_STEPS = ["Delete node_modules and other build folders", "Zip only your project's own files", "Upload the new ZIP"]
 TOO_BIG_STEPS = ["Remove videos, datasets and other large files", "Upload the new ZIP"]
-# NEW (non-Laravel databases): we only make MySQL databases. What an app written for another one needs instead
+# NEW (non-Laravel databases): what an app written for a database we can't make needs instead
+# CHANGED (managed Postgres): we make PostgreSQL databases now, except for apps that can only talk to Neon
 OTHER_DATABASES = {
-    "postgres": "Your app uses PostgreSQL. We can only create MySQL databases for now, so add DATABASE_URL from a hosted PostgreSQL database (for example Neon or Supabase).",
+    "postgres": "Your app uses Neon's own driver, which only works with a Neon database. Add DATABASE_URL from your Neon project.",
     "mongodb": "Your app uses MongoDB. We can't create MongoDB databases, so add your connection link (for example from MongoDB Atlas) as the variable your app reads.",
 }
 
@@ -228,18 +229,22 @@ def check_database(framework: str, app_folder: str, env: dict[str, str], progres
         engine, evidence = database_evidence(framework, app_folder)
     name = DATABASE_NAMES.get(engine or "", "Database")
 
-    if should_create_database(framework, app_folder, env):
+    # CHANGED (managed Postgres): MySQL or PostgreSQL, whichever the app is written for
+    wanted = database_to_create(framework, app_folder, env)
+    if wanted is not None:
         progress.log("Your app uses " + name + " (found in " + evidence + ")" if engine and engine != "sqlite" else "Your app needs a database")
-        progress.log("Creating a MySQL database for you")
-        made = create_database(project_id, env, progress)
-        return "MySQL · created for you" if made else "MySQL · couldn't create one"
+        progress.log("Creating a " + DATABASE_NAMES[wanted] + " database for you")
+        made = create_database(project_id, env, progress, wanted)
+        if made is None:
+            return DATABASE_NAMES[wanted] + " · couldn't create one"
+        return DATABASE_NAMES[made] + " · created for you"
     if is_managed_database(env):
         progress.log("Using the database we made for you", "success")
-        return "MySQL · made by vibe-deploy"
+        return managed_database_name(env) + " · made by vibe-deploy"
     if has_database(env) or has_own_database_settings(env):
         progress.log("Using your own database")
         return "Your own database"
-    if engine in OTHER_DATABASES or engine in {"pgsql", "sqlsrv"}:
+    if engine in OTHER_DATABASES or engine == "sqlsrv":
         progress.log("Your app uses " + name + " (found in " + evidence + ")")
         return name + " · add your connection details"
     if engine == "sqlite":
@@ -247,6 +252,11 @@ def check_database(framework: str, app_folder: str, env: dict[str, str], progres
         return "SQLite file inside your app"
     progress.log("No database needed")
     return None
+
+
+# NEW (managed Postgres): "PostgreSQL" or "MySQL", for a database we made
+def managed_database_name(env: dict[str, str]) -> str:
+    return "PostgreSQL" if env.get("DB_CONNECTION", "").strip().lower() == "pgsql" else "MySQL"
 
 
 # NEW (database summary): "MySQL · created for you" + ["data loaded from schema.sql", "tables created"]
@@ -460,16 +470,23 @@ def ensure_secrets(project_id: int | None, names: list[str], env: dict[str, str]
 
 
 # NEW (managed databases): makes this project's database and adds its settings to env (hidden in logs, as above)
-def create_database(project_id: int | None, env: dict[str, str], progress: Progress) -> bool:
+# CHANGED (managed Postgres): engine says which kind. Returns the kind the project has ("mysql" or "postgres"),
+# or None if it couldn't make one
+def create_database(project_id: int | None, env: dict[str, str], progress: Progress, engine: str = "mysql") -> str | None:
     answer = None
     if project_id is not None:
-        answer = ask_api("/internal/projects/" + str(project_id) + "/database", {})
+        answer = ask_api("/internal/projects/" + str(project_id) + "/database", {"engine": engine})
     if answer is None:
         progress.log("We couldn't create a database automatically.", "warn")
-        return False
+        return None
     env.update(answer["env"])
     progress.log("Created a database for you" if answer["created"] else "Using the database we made for you", "success")
-    return True
+    # an older API doesn't say, and only makes MySQL
+    made = answer.get("engine", "mysql")
+    if made != engine:
+        progress.log("This project already has a " + DATABASE_NAMES[made] + " database, but your app is written for "
+                     + DATABASE_NAMES[engine] + ". It may not connect.", "warn")
+    return made
 
 
 # NEW (managed databases): the "database" stage. Creates the app's tables
@@ -524,7 +541,10 @@ def import_data_export(container_id: str, env: dict[str, str], progress: Progres
     name = os.path.relpath(export_path, app_folder)
     progress.log("Found your data export " + name)
     # CHANGED (non-Laravel databases): other apps go through the mysql tool, not Laravel's own connection
-    if framework == "laravel":
+    # CHANGED (managed Postgres): a PostgreSQL database goes through psql, for every app
+    if managed_database_name(env) == "PostgreSQL":
+        answer = import_with_psql(env, export_path)
+    elif framework == "laravel":
         answer = import_into_laravel(container_id, export_path)
     else:
         answer = import_with_mysql(env, export_path)

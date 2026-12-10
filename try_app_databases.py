@@ -11,8 +11,8 @@ os.environ["WORKER_TOKEN"] = "test"
 from types import SimpleNamespace
 import worker
 import vibe_agent.builder.data_import as data_import
-from vibe_agent.app_database import app_database, migration_command, runtime_names
-from vibe_agent.missing_env import missing_before_build, should_create_database
+from vibe_agent.app_database import app_database, migration_command, needs_neon, runtime_names
+from vibe_agent.missing_env import database_to_create, missing_before_build, should_create_database
 
 results = []
 def check(name, got, want):
@@ -59,11 +59,23 @@ check("mysql app, nothing set -> make one", should_create_database("node-server"
 check("only unrelated variables set -> make one", should_create_database("node-server", node("express", "mysql2"), {"JWT_SECRET": "x"}), True)
 for name in ["DATABASE_URL", "DB_HOST", "MYSQL_HOST", "DB_USER", "MYSQL_PASSWORD"]:
     check("the user set " + name + " -> no", should_create_database("node-server", node("express", "mysql2"), {name: "x"}), False)
-check("postgres app -> no, we only make MySQL", should_create_database("node-server", node("express", "pg"), {}), False)
+# CHANGED (managed Postgres): we make PostgreSQL databases too
+check("postgres app -> make a PostgreSQL one", database_to_create("node-server", node("express", "pg"), {}), "postgres")
+check("mysql app -> make a MySQL one", database_to_create("node-server", node("express", "mysql2"), {}), "mysql")
+check("Prisma postgresql -> PostgreSQL", database_to_create("next", node("@prisma/client", extra={"prisma/schema.prisma": prisma("postgresql")}), {}), "postgres")
+check("Neon's driver only -> no, it needs Neon", database_to_create("next", node("next", "@neondatabase/serverless"), {}), None)
+check("Vercel Postgres only -> no", database_to_create("next", node("next", "@vercel/postgres"), {}), None)
+check("Neon driver + pg -> yes", database_to_create("next", node("next", "@neondatabase/serverless", "pg"), {}), "postgres")
+check("Prisma's Neon adapter -> no", needs_neon(node("@prisma/client", "@prisma/adapter-neon", "@neondatabase/serverless")), True)
+check("user set PGHOST -> no", database_to_create("node-server", node("express", "pg"), {"PGHOST": "x"}), None)
+check("user set POSTGRES_URL -> no", database_to_create("node-server", node("express", "pg"), {"POSTGRES_URL": "x"}), None)
+check("mongodb app -> no", database_to_create("node-server", node("express", "mongoose"), {}), None)
+check("FastAPI + asyncpg -> PostgreSQL", database_to_create("fastapi", make_app({"requirements.txt": "fastapi\nasyncpg\n"}), {}), "postgres")
 check("no database at all -> no", should_create_database("node-server", node("express"), {}), False)
 check("couldn't make one -> ask for DATABASE_URL", missing_before_build("node-server", node("express", "mysql2"), {}), ["DATABASE_URL"])
 check("has one -> nothing to ask", missing_before_build("node-server", node("express", "mysql2"), {"DATABASE_URL": "mysql://x"}), [])
-check("postgres app -> nothing asked before the build", missing_before_build("node-server", node("express", "pg"), {}), [])
+check("postgres app we couldn't make one for -> ask for DATABASE_URL", missing_before_build("node-server", node("express", "pg"), {}), ["DATABASE_URL"])
+check("Neon-only app -> nothing asked before the build", missing_before_build("next", node("next", "@neondatabase/serverless"), {}), [])
 
 print("--- the same database under the names the app uses")
 MANAGED = {"DATABASE_URL": "mysql://u:pw@h:3308/d", "DB_URL": "mysql://u:pw@h:3308/d", "DB_CONNECTION": "mysql", "DB_HOST": "h", "DB_PORT": "3308", "DB_DATABASE": "d", "DB_USERNAME": "u", "DB_PASSWORD": "pw"}
@@ -77,6 +89,15 @@ names = runtime_names("fastapi", make_app({"requirements.txt": "fastapi\nsqlalch
 check("Python + PyMySQL -> mysql+pymysql://", (names["DATABASE_URL"], names["DB_URL"]), ("mysql+pymysql://u:pw@h:3308/d", "mysql+pymysql://u:pw@h:3308/d"))
 check("Python + mysqlclient -> mysql:// stays", "DATABASE_URL" in runtime_names("flask", make_app({"requirements.txt": "flask\nmysqlclient\npymysql\n"}), MANAGED), False)
 check("Python + aiomysql -> mysql+aiomysql://", runtime_names("fastapi", make_app({"requirements.txt": "aiomysql\n"}), MANAGED)["DATABASE_URL"], "mysql+aiomysql://u:pw@h:3308/d")
+PG = {"DATABASE_URL": "postgresql://u:pw@h:5433/d", "DB_URL": "postgresql://u:pw@h:5433/d", "DB_CONNECTION": "pgsql", "DB_HOST": "h", "DB_PORT": "5433", "DB_DATABASE": "d", "DB_USERNAME": "u", "DB_PASSWORD": "pw"}
+names = runtime_names("node-server", node("express", "pg"), PG)
+check("PostgreSQL: PGHOST, PGUSER, PGPASSWORD, PGDATABASE, PGPORT", [names.get(n) for n in ["PGHOST", "PGUSER", "PGPASSWORD", "PGDATABASE", "PGPORT"]], ["h", "u", "pw", "d", "5433"])
+check("PostgreSQL: POSTGRES_URL and DIRECT_URL", (names.get("POSTGRES_URL"), names.get("DIRECT_URL")), (PG["DATABASE_URL"], PG["DATABASE_URL"]))
+check("PostgreSQL: no MYSQL_ names", any(name.startswith("MYSQL") for name in names), False)
+check("Python + SQLAlchemy + psycopg2 -> postgresql:// stays", "DATABASE_URL" in runtime_names("fastapi", make_app({"requirements.txt": "sqlalchemy\npsycopg2-binary\n"}), PG), False)
+check("Python + SQLAlchemy + psycopg 3 -> postgresql+psycopg://", runtime_names("fastapi", make_app({"requirements.txt": "sqlalchemy\npsycopg[binary]\n"}), PG)["DATABASE_URL"], "postgresql+psycopg://u:pw@h:5433/d")
+check("Python + SQLModel + asyncpg -> postgresql+asyncpg://", runtime_names("fastapi", make_app({"requirements.txt": "sqlmodel\nasyncpg\n"}), PG)["DATABASE_URL"], "postgresql+asyncpg://u:pw@h:5433/d")
+check("asyncpg on its own (no SQLAlchemy) -> plain link", "DATABASE_URL" in runtime_names("fastapi", make_app({"requirements.txt": "asyncpg\n"}), PG), False)
 check("the user's own postgres link is never touched", runtime_names("fastapi", make_app({"requirements.txt": "pymysql\n"}), {**MANAGED, "DATABASE_URL": "postgresql://mine"}).get("DATABASE_URL"), None)
 
 print("--- how the tables are made")
@@ -86,6 +107,9 @@ check("Prisma schema but no prisma package -> None", migration_command("next", n
 check("Alembic -> alembic upgrade head", migration_command("fastapi", make_app({"requirements.txt": "fastapi\nalembic\n", "alembic.ini": "[alembic]"})), ["alembic", "upgrade", "head"])
 check("Flask-Migrate -> flask db upgrade", migration_command("flask", make_app({"requirements.txt": "flask\nFlask-Migrate\n", "migrations/env.py": ""})), ["flask", "db", "upgrade"])
 check("plain mysql2 -> None", migration_command("node-server", node("express", "mysql2")), None)
+check("Drizzle with migrations -> drizzle-kit migrate", migration_command("node-server", node("drizzle-orm", "pg", dev=["drizzle-kit"], extra={"drizzle.config.ts": "", "drizzle/meta/_journal.json": "{}"})), ["npx", "--no-install", "drizzle-kit", "migrate"])
+check("Drizzle without migrations -> drizzle-kit push", migration_command("node-server", node("drizzle-orm", "pg", dev=["drizzle-kit"], extra={"drizzle.config.ts": ""})), ["npx", "--no-install", "drizzle-kit", "push"])
+check("Drizzle without a config -> None", migration_command("node-server", node("drizzle-orm", "pg", dev=["drizzle-kit"])), None)
 
 print("--- whole deploys (Docker and the API replaced)")
 class Log:
@@ -96,12 +120,15 @@ class Log:
     def flush(self): pass
 
 API_MANAGED = {**MANAGED, "DB_DATABASE": "proj_5_abcdef12"}
+API_PG = {**PG, "DB_DATABASE": "proj_5_abcdef12"}
 def deploy(framework, folder, env, migrate=None, api_ok=True, imported=None):
-    seen = SimpleNamespace(calls=[], envs=[], commands=[], imports=[])
+    seen = SimpleNamespace(calls=[], envs=[], commands=[], imports=[], bodies=[])
     def post(path, body):
-        seen.calls.append(path)
+        seen.calls.append(path); seen.bodies.append(body)
         if not api_ok: return 503, None
-        if path.endswith("/database"): return 200, {"created": True, "env": API_MANAGED}
+        if path.endswith("/database"):
+            if body.get("engine") == "postgres": return 200, {"created": True, "env": API_PG, "engine": "postgres"}
+            return 200, {"created": True, "env": API_MANAGED, "engine": "mysql"}
         if path.endswith("/ensure-secrets"): return 200, {"generated": [], "env": {}}
         return 204, None
     def run(tag, port, runtime_env):
@@ -110,7 +137,10 @@ def deploy(framework, folder, env, migrate=None, api_ok=True, imported=None):
         seen.commands.append(command); return migrate or {"ok": True, "logs": "done"}
     def import_with_mysql(env, path):
         seen.imports.append(os.path.basename(path)); return imported or {"status": "imported", "message": ""}
+    def import_with_psql(env, path):
+        seen.imports.append("psql:" + os.path.basename(path)); return imported or {"status": "imported", "message": ""}
     worker.post = post; worker.run = run; worker.run_app_migrations = run_app_migrations; worker.import_with_mysql = import_with_mysql
+    worker.import_with_psql = import_with_psql
     worker.generate = lambda manifest, app_folder: {"error": None, "dockerfile": "FROM x", "dockerignore": "", "port": 80, "build_args": {}, "runtime_env": {}, "plan": SimpleNamespace(framework=framework)}
     worker.build = lambda *args, **kwargs: {"ok": True, "logs": "built"}
     worker.is_running = lambda container_id: True
@@ -140,8 +170,14 @@ outcome, seen, log = deploy("fastapi", make_app({"requirements.txt": "fastapi\ns
 check("FastAPI + PyMySQL: starts with mysql+pymysql://", seen.envs[0]["DATABASE_URL"], "mysql+pymysql://u:pw@h:3308/d")
 check("but the log never shows the password", any("pw" in t for t in log.lines), False)
 
-outcome, seen, log = deploy("node-server", node("express", "pg"), {})
-check("Postgres app: no database made, the page says what to do", (outcome["success"], any(p.endswith("/database") for p in seen.calls), any("PostgreSQL" in t for t in log.lines)), (True, False, True))
+outcome, seen, log = deploy("node-server", node("express", "pg", extra={"dump.sql": "CREATE TABLE notes (id serial);"}), {})
+check("Postgres app: asks for a PostgreSQL database", [b for p, b in zip(seen.calls, seen.bodies) if p.endswith("/database")], [{"engine": "postgres"}])
+check("starts with PGHOST and the postgresql:// link", (outcome["success"], seen.envs[0]["DATABASE_URL"], seen.envs[0]["PGHOST"]), (True, PG["DATABASE_URL"], "h"))
+check("its .sql goes in with psql", seen.imports, ["psql:dump.sql"])
+outcome, seen, log = deploy("node-server", node("express", "mysql2"), {})
+check("MySQL app still asks for MySQL", [b for p, b in zip(seen.calls, seen.bodies) if p.endswith("/database")], [{"engine": "mysql"}])
+outcome, seen, log = deploy("next", node("next", "@neondatabase/serverless"), {})
+check("Neon-only app: no database made, the page says what to do", (any(p.endswith("/database") for p in seen.calls), any("Neon" in t for t in log.lines)), (False, True))
 outcome, seen, log = deploy("node-server", node("express", "pg"), {"DATABASE_URL": "postgresql://neon"})
 check("Postgres app with its own link: no warning", any("PostgreSQL" in t for t in log.lines), False)
 
@@ -162,7 +198,13 @@ check("second deploy: the database we made", (log.summaries[-1], "Using the data
 outcome, seen, log = deploy("node-server", node("express", "pg"), {"DATABASE_URL": "postgresql://neon"})
 check("their own database", log.summaries[-1], "Your own database")
 outcome, seen, log = deploy("node-server", node("express", "pg"), {})
-check("PostgreSQL with no link", log.summaries[-1], "PostgreSQL · add your connection details")
+check("PostgreSQL made for them", log.summaries[-1], "PostgreSQL · created for you")
+outcome, seen, log = deploy("node-server", node("express", "pg"), dict(API_PG))
+check("second deploy: PostgreSQL we made", log.summaries[-1], "PostgreSQL · made by vibe-deploy")
+outcome, seen, log = deploy("next", node("next", "@neondatabase/serverless"), {})
+check("Neon-only with no link", log.summaries[-1], "PostgreSQL · add your connection details")
+outcome, seen, log = deploy("node-server", node("express", "pg"), {}, api_ok=False)
+check("couldn't make a PostgreSQL one", (log.summaries[0], outcome.get("missing_env")), ("PostgreSQL · couldn't create one", ["DATABASE_URL"]))
 outcome, seen, log = deploy("vite", node("vite"), {})
 check("a frontend", (set(log.summaries), "No database needed" in log.lines), ({"No database needed"}, True))
 outcome, seen, log = deploy("node-server", node("express", "mysql2"), {}, api_ok=False)
@@ -210,6 +252,60 @@ else:
     check("a broken export -> failed, with mysql's message", (answer["status"], "nowhere" in answer["message"]), ("failed", True))
     check("and the database is empty again", sql("SHOW TABLES;"), "")
     check("the password is never on the command line", any("pw123456" in " ".join(command) for command in commands), False)
+
+# NEW (managed Postgres)
+print("--- loading a .sql file with psql")
+port = os.environ.get("TEST_POSTGRES_PORT")
+if port is None:
+    print("skipped: set TEST_POSTGRES_PORT to run these against a real PostgreSQL (database, user and password as below)")
+else:
+    DATABASE = {"DB_HOST": "127.0.0.1", "DB_PORT": port, "DB_USERNAME": "proj_5_abcdef12", "DB_PASSWORD": "pw123456", "DB_DATABASE": "proj_5_abcdef12"}
+    real_run = subprocess.run
+    commands = []
+    def local_psql(command, **kwargs):
+        commands.append(command)
+        if command[:2] == ["docker", "run"]:
+            command = command[command.index(data_import.POSTGRES_CLIENT_IMAGE) + 1:]
+        return real_run(command, **kwargs)
+    data_import.subprocess.run = local_psql
+    def pg(text):
+        return real_run(["psql", "-h", "127.0.0.1", "-p", port, "-U", "proj_5_abcdef12", "-d", "proj_5_abcdef12", "-tA", "-q"], input=text,
+                        capture_output=True, text=True, env={**os.environ, "PGPASSWORD": "pw123456"}).stdout.strip()
+    pg("DROP TABLE IF EXISTS orders, users, broken, \"Mixed\" CASCADE;")
+    # what pg_dump of a Neon database looks like: owner lines naming Neon's login, COPY data, a sequence
+    dump = """--
+-- PostgreSQL database dump
+SET statement_timeout = 0;
+SELECT pg_catalog.set_config('search_path', '', false);
+COMMENT ON SCHEMA public IS 'standard public schema';
+CREATE TABLE public.users (id integer NOT NULL, name text);
+ALTER TABLE public.users OWNER TO neondb_owner;
+CREATE SEQUENCE public.users_id_seq AS integer START WITH 1;
+ALTER SEQUENCE public.users_id_seq OWNER TO neondb_owner;
+CREATE TABLE public.orders (id integer, user_id integer);
+CREATE TABLE public."Mixed" (id integer);
+COPY public.users (id, name) FROM stdin;
+1	a;b
+2	it's
+\\.
+INSERT INTO public.orders VALUES (1, 1);
+GRANT ALL ON SCHEMA public TO neondb_owner;
+"""
+    export = make_app({"dump.sql": dump})
+    check("empty database -> imported", data_import.import_with_psql(DATABASE, os.path.join(export, "dump.sql")), {"status": "imported", "message": ""})
+    check("COPY rows are there", pg("SELECT name FROM users ORDER BY id;"), "a;b\nit's")
+    check("again -> has data, left alone", data_import.import_with_psql(DATABASE, os.path.join(export, "dump.sql"))["status"], "has_data")
+    pg("DELETE FROM orders; DELETE FROM users;")
+    check("empty tables (made by the app) -> replaced by the export", data_import.import_with_psql(DATABASE, os.path.join(export, "dump.sql"))["status"], "imported")
+    pg("DROP TABLE orders, users, \"Mixed\" CASCADE; DROP SEQUENCE IF EXISTS users_id_seq;")
+    mysql_dump = make_app({"bad.sql": "CREATE TABLE broken (id int AUTO_INCREMENT PRIMARY KEY);\nINSERT INTO broken VALUES (1);\n"})
+    answer = data_import.import_with_psql(DATABASE, os.path.join(mysql_dump, "bad.sql"))
+    check("a MySQL export -> failed, with psql's message", (answer["status"], "AUTO_INCREMENT" in answer["message"]), ("failed", True))
+    half = make_app({"half.sql": "CREATE TABLE broken (id int);\nINSERT INTO nowhere VALUES (1);\n"})
+    answer = data_import.import_with_psql(DATABASE, os.path.join(half, "half.sql"))
+    check("a half-good export -> nothing kept", (answer["status"], pg("SELECT count(*) FROM pg_tables WHERE schemaname = 'public';")), ("failed", "0"))
+    check("the password is never on the command line", any("pw123456" in " ".join(command) for command in commands), False)
+    data_import.subprocess.run = real_run
 
 print()
 print(str(sum(results)) + "/" + str(len(results)) + " passed")

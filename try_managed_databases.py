@@ -10,7 +10,7 @@ import worker
 import vibe_agent.builder.database as database
 import json
 from vibe_agent.generator.planner import LARAVEL_START, php_version_for_lock
-from vibe_agent.missing_env import has_database, laravel_connection, should_create_database
+from vibe_agent.missing_env import has_database, laravel_connection, database_to_create, should_create_database
 
 results = []
 def check(name, got, want):
@@ -32,7 +32,11 @@ check("only APP_KEY set -> yes", should_create_database("laravel", mysql, {"APP_
 check("an empty setting counts as not set -> yes", should_create_database("laravel", mysql, {"DB_HOST": " "}), True)
 check("MariaDB -> yes", should_create_database("laravel", make_app("DB_CONNECTION=mariadb"), {}), True)
 check("SQLite -> no", should_create_database("laravel", make_app("DB_CONNECTION=sqlite\n# DB_HOST=x"), {}), False)
-check("PostgreSQL -> no, we only make MySQL", should_create_database("laravel", make_app("DB_CONNECTION=pgsql"), {}), False)
+# CHANGED (managed Postgres): a Laravel app set to pgsql gets a PostgreSQL database
+check("PostgreSQL -> yes", should_create_database("laravel", make_app("DB_CONNECTION=pgsql"), {}), True)
+check("PostgreSQL -> a PostgreSQL one", database_to_create("laravel", make_app("DB_CONNECTION=pgsql"), {}), "postgres")
+check("MySQL -> a MySQL one", database_to_create("laravel", make_app("DB_CONNECTION=mysql"), {}), "mysql")
+check("SQL Server -> no", database_to_create("laravel", make_app("DB_CONNECTION=sqlsrv"), {}), None)
 check("no files to go by -> no", should_create_database("laravel", make_app(), {}), False)
 check("config/database.php says mysql -> yes", should_create_database("laravel", make_app(config="'default' => env('DB_CONNECTION', 'mysql'),"), {}), True)
 check("config/database.php says sqlite -> no", should_create_database("laravel", make_app(config="'default' => env('DB_CONNECTION', 'sqlite'),"), {}), False)

@@ -151,6 +151,9 @@ NO_ANSWER_REASON = "Your app started but didn't answer on port {port}. Check tha
 TOO_MANY_FILES_REASON = "Your ZIP has more than 2000 files. Zip only your project's own files and try again."
 MISSING_ENV_REASON = "Your app needs settings it doesn't have yet: {names}. Add them and deploy again."
 TOO_BIG_REASON = "Your ZIP is over 200 MB when unzipped. Remove large files like videos or datasets and try again."
+# NEW (download errors): a package server or the network let us down while building
+DOWNLOAD_REASON = "A download failed while we were building your app. This is on our side, not your code. Click Retry deployment."
+DOWNLOAD_STEPS = ["Click Retry deployment", "Still failing? Wait a few minutes and retry"]
 # NEW (script check): every app in the ZIP turned out to be a script that runs once, not a website
 ONLY_SCRIPTS_STEPS = ["Check your ZIP has the website or API you want online", "Upload the new ZIP"]
 
@@ -291,6 +294,27 @@ def short_steps(steps: list[str]) -> list[str]:
             text = text[:MAX_STEP_CHARACTERS - 1].rstrip() + "…"
         result.append(text)
     return result
+
+
+# NEW (download errors): what the tools print when a download is what stopped the build. Only messages that can't
+# come from the user's own code: an app that can't reach its own API while building is not "on our side"
+DOWNLOAD_ERRORS = re.compile("|".join([
+    r"\bE: Failed to fetch ",                                                    # Debian packages (apt)
+    r"npm (?:error|ERR!) code (?:ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|ERR_SOCKET_TIMEOUT)\b",
+    r"curl error \d+ while downloading https://(?:repo\.packagist\.org|api\.github\.com|codeload\.github\.com)",   # composer
+    r"ERROR: Could not install packages due to an OSError: HTTPSConnectionPool",   # pip
+    # Docker's own images. "not found" is left out: that is a wrong version, which auto-fix can correct
+    r"failed to solve: .*(?:TLS handshake timeout|i/o timeout|connection reset by peer|no such host|toomanyrequests)",
+]))
+
+
+def download_failed(logs: str) -> bool:
+    # only the step that failed counts: Docker repeats its last lines after "------" and " > [step".
+    # A download that failed earlier, was tried again and worked, didn't stop the build
+    start = logs.rfind("------\n > [")
+    if start == -1:
+        return DOWNLOAD_ERRORS.search("\n".join(logs.splitlines()[-30:])) is not None
+    return DOWNLOAD_ERRORS.search(logs[start:]) is not None
 
 
 def explain(logs: str) -> tuple[str | None, list[str]]:
@@ -654,6 +678,10 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
     port = plan["port"]
     if not result["ok"]:
         print("   build failed:", last_line(result["logs"]))
+        # NEW (download errors): nothing in the app to fix, so don't spend minutes asking the LLM
+        if download_failed(result["logs"]):
+            progress.log("A download failed. This is on our side, not your code.", "error")
+            return {"folder": manifest.folder, "success": False, "url": None, "logs": result["logs"], "reason": DOWNLOAD_REASON, "next_steps": DOWNLOAD_STEPS}
         if not can_auto_fix(unpacked, manifest):
             reason, next_steps = explain(result["logs"])
             return {"folder": manifest.folder, "success": False, "url": None, "logs": result["logs"], "reason": reason, "next_steps": next_steps}

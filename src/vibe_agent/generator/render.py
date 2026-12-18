@@ -146,6 +146,9 @@ RUN {plan.build_command}
 FROM dunglas/frankenphp:1-php{plan.runtime_version}
 WORKDIR /app
 
+# download Debian packages over https: over plain http some networks mix up the files, and the build fails
+RUN find /etc/apt -type f \\( -name '*.sources' -o -name '*.list' \\) -exec sed -i 's|http://deb.debian.org|https://deb.debian.org|g' {{}} +
+
 # PHP extensions most Laravel apps need (MySQL + Postgres drivers included)
 RUN install-php-extensions pdo_mysql pdo_pgsql mbstring bcmath intl zip gd exif pcntl opcache
 

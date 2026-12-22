@@ -161,6 +161,58 @@ def workspace_app_path(manifest: Manifest) -> str | None:
         return None          # the app IS the root, so treat it like a normal app
     return app_path
 
+# NEW (React Router): React Router v7 in framework mode (and Remix, which it grew out of) builds with Vite,
+# but it is not a plain Vite site. It writes build/client and build/server, not dist/, and with
+# server rendering on (the default) it is a Node server that must keep running
+REACT_ROUTER_PACKAGES = ["@react-router/dev", "@remix-run/dev"]
+REACT_ROUTER_CONFIGS = ["react-router.config.ts", "react-router.config.js", "react-router.config.mjs"]
+
+
+def is_react_router(manifest: Manifest) -> bool:
+    package_json = read_package_json(manifest)
+    dependencies = package_json.get("dependencies", {}) | package_json.get("devDependencies", {})
+    for name in REACT_ROUTER_PACKAGES:
+        if name in dependencies:
+            return True
+    return False
+
+
+def is_remix(manifest: Manifest) -> bool:
+    package_json = read_package_json(manifest)
+    dependencies = package_json.get("dependencies", {}) | package_json.get("devDependencies", {})
+    return "@remix-run/dev" in dependencies
+
+
+def react_router_config(manifest: Manifest) -> str:
+    names = REACT_ROUTER_CONFIGS
+    if is_remix(manifest):
+        names = ["vite.config.ts", "vite.config.js", "vite.config.mjs"]      # Remix sets ssr in its Vite plugin
+    for name in names:
+        text = manifest.marker_files.get(name)
+        if text:
+            return text
+    return ""
+
+
+def without_comments(text: str) -> str:
+    # so "// set ssr: false for SPA mode" in a comment doesn't count
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    return re.sub(r"(^|[^:])//.*", r"\1", text)
+
+
+def react_router_is_spa(manifest: Manifest) -> bool:
+    # server rendering is on unless the config says ssr: false
+    return re.search(r"\bssr\s*:\s*false\b", without_comments(react_router_config(manifest))) is not None
+
+
+def react_router_build_dir(manifest: Manifest) -> str:
+    # "build" unless the config sets buildDirectory
+    match = re.search(r"buildDirectory\s*:\s*['\"]([^'\"]+)['\"]", without_comments(react_router_config(manifest)))
+    if match:
+        return match.group(1).removeprefix("./").rstrip("/")
+    return "build"
+
+
 def detect_framework(manifest: Manifest) -> str | None:
     #framework: Literal["next", "vite", "node-server", "fastapi", "static"]
 
@@ -175,6 +227,13 @@ def detect_framework(manifest: Manifest) -> str | None:
         dependencies = package_json.get("dependencies", {})| package_json.get("devDependencies",{}) 
             # | means join dependecies and devDependencies 
         
+        # React Router before Vite: its apps have vite too. SPA mode is static files like a Vite site;
+        # with server rendering it runs as a Node server
+        if is_react_router(manifest):
+            if react_router_is_spa(manifest):
+                return "vite"
+            return "node-server"
+
         for package_name, framework in FRAMEWORK_BY_PACKAGE.items():
             if package_name in dependencies:
                 return framework
@@ -349,6 +408,12 @@ def detect_start_command(manifest: Manifest, framework: str, package_manager: st
         if "start" in scripts and not is_dev_command(scripts["start"]):
             return f"{RUN_SCRIPT.get(package_manager, 'npm run')} start"
 
+        # React Router with server rendering: its own server runs the built app
+        if is_react_router(manifest):
+            server = f"./{react_router_build_dir(manifest)}/server/index.js"
+            serve = "remix-serve" if is_remix(manifest) else "react-router-serve"
+            return f"{EXEC_TOOL.get(package_manager, 'npx')} {serve} {server}"
+
         # ↓ only reached if the line above did NOT return, so it works like "else"
         dev_script = scripts.get("dev", "")
         for word in dev_script.split():
@@ -378,7 +443,12 @@ def detect_output_dir(manifest: Manifest, framework: str) -> str | None:
 
     # Vite: a custom outDir from its config, otherwise "dist"
     out = "dist"
+    # React Router in SPA mode writes the site to build/client
+    if is_react_router(manifest):
+        out = react_router_build_dir(manifest) + "/client"
     for name in ["vite.config.ts", "vite.config.js", "vite.config.mjs"]:
+        if is_react_router(manifest):
+            break      # its outDir is ignored: React Router picks the folders itself
         config = manifest.marker_files.get(name)
         if config:
             match = re.search(r"outDir\s*:\s*['\"]([^'\"]+)['\"]", config)

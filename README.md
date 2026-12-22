@@ -26,6 +26,7 @@ For each deployment, the agent:
 |---|---|
 | React and Vite | `vite build`, then served as static files, with page refresh working for client-side routes |
 | Next.js | `next build`, then `next start` |
+| React Router v7 and Remix | with server rendering (the default): your `build` and `start` scripts, as a Node server. With `ssr: false`: served as static files from `build/client` |
 | Node.js servers (Express and others) | your `start` script, or `server.js` / `index.js` / `app.js` |
 | FastAPI | `uvicorn` on port 8000, from `main.py`, `app/main.py`, `src/main.py` or `app.py` |
 | Flask | `gunicorn` on port 5000 |

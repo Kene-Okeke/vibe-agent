@@ -338,7 +338,7 @@ EVIDENCE_FILES = ["package.json", "requirements.txt", "pyproject.toml", "index.h
 def is_marker(file: str) -> bool:
     if file in EVIDENCE_FILES or  file in NODE_LOCK_FILES or  file in PYTHON_LOCK_FILES or file in PHP_LOCK_FILES:
         return True
-    if file.startswith("vite.config.") or file.startswith("next.config."):
+    if file.startswith("vite.config.") or file.startswith("next.config.") or file.startswith("react-router.config."):
         return True
 
     return False
@@ -361,7 +361,7 @@ def should_read(file: str ) -> bool:
 
     if file in FILES_TO_READ:
         return True
-    if file.startswith("vite.config.") or file.startswith("next.config."):
+    if file.startswith("vite.config.") or file.startswith("next.config.") or file.startswith("react-router.config."):
         return True
     return False
 

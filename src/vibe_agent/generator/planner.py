@@ -213,6 +213,34 @@ def react_router_build_dir(manifest: Manifest) -> str:
     return "build"
 
 
+# NEW (plain Node): the file a command like "node server.js" or "node --enable-source-maps dist/index.js" runs
+def node_file_in(command: str) -> str | None:
+    words = command.split()
+    if not words or words[0] != "node":
+        return None
+    for word in words[1:]:
+        if not word.startswith("-"):
+            return word.removeprefix("./")
+    return None
+
+
+# NEW (plain Node): a server written with Node's own http module, so no Express or similar to spot it by.
+# Sure only when the start script runs a file with node (or one the build makes), or, with no scripts at all,
+# a server.js / app.js / index.js sits next to package.json. A frontend always has a build script, so it never
+# reaches the second case
+def is_plain_node_server(manifest: Manifest, package_json: dict) -> bool:
+    scripts = package_json.get("scripts", {})
+    start = scripts.get("start", "")
+    file = node_file_in(start)
+    if file is not None:
+        if is_dev_command(start):
+            return False
+        return file in manifest.files or file + ".js" in manifest.files or "build" in scripts
+    if not scripts:
+        return any(name in manifest.files for name in ["server.js", "app.js", "index.js"])
+    return False
+
+
 def detect_framework(manifest: Manifest) -> str | None:
     #framework: Literal["next", "vite", "node-server", "fastapi", "static"]
 
@@ -245,7 +273,11 @@ def detect_framework(manifest: Manifest) -> str | None:
 
     if "flask" in requirements:          # ← add
         return "flask"
-    
+
+    # NEW (plain Node): after every named framework, so those always win
+    if package_json and is_plain_node_server(manifest, package_json):
+        return "node-server"
+
     if manifest.app_type == "static":
         return "static"
 

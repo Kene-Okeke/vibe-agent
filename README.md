@@ -53,6 +53,7 @@ Settings, in a `.env` file next to `worker.py`:
 | `API_URL` | The Vibe Deploy API the worker takes jobs from |
 | `WORKER_TOKEN` | The secret that lets this worker talk to the API |
 | `GEMINI_API_KEY` | Optional. Lets the agent fill in unknown build settings and suggest fixes |
+| `ANTHROPIC_API_KEY` | Optional. Used when Gemini fails or is busy, so unknown build settings and fixes still get an answer. Get one at https://platform.claude.com |
 | `AUTO_FIX` | Optional. `off` turns automatic fixes off (default `on`) |
 | `PUBLIC_DOMAIN`, `CADDY_APPS_FOLDER` | Server only. The domain apps get addresses on, and the folder of Caddy files that route them. Without these, apps keep a local address |
 

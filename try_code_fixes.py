@@ -115,6 +115,7 @@ class Log:
     def __init__(self): self.lines = []
     def set_stage(self, stage): pass
     def log(self, text, level=None): self.lines.append(text)
+    def set_database(self, summary): pass
     def flush(self): pass
 
 ZIP = {

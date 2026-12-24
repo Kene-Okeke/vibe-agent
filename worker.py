@@ -30,7 +30,7 @@ from vibe_agent.generator.planner import detect_framework
 from vibe_agent.missing_env import missing_before_build, missing_from_crash, read_env_example, local_address_warnings
 from vibe_agent.missing_env import DATABASE_SETTING_NAMES, database_to_create, has_database, laravel_connection
 from vibe_agent.script_check import looks_like_script   # NEW (script check)
-from vibe_agent.llm import ask_llm
+from vibe_agent.llm import ask_llm, has_llm
 
 load_dotenv()
 API_URL = os.environ["API_URL"]
@@ -158,7 +158,7 @@ DOWNLOAD_STEPS = ["Click Retry deployment", "Still failing? Wait a few minutes a
 ONLY_SCRIPTS_STEPS = ["Check your ZIP has the website or API you want online", "Upload the new ZIP"]
 
 # auto-fix: when a build fails, Kene's fix loop asks the LLM what went wrong and rebuilds (up to 3 times).
-# AUTO_FIX=off turns it off. It also needs GEMINI_API_KEY in .env.
+# AUTO_FIX=off turns it off. It also needs GEMINI_API_KEY or ANTHROPIC_API_KEY in .env (Gemini is tried first, then Claude).
 # On its own it only changes our build settings (commands, port, versions). A change to the user's code is
 # shown to them first, and only made (in the unpacked copy, never their ZIP) after they approve it.
 AUTO_FIX = os.getenv("AUTO_FIX", "on") == "on"
@@ -181,7 +181,7 @@ def redact(text: str, env: dict[str, str]) -> str:
 
 
 def can_auto_fix(unpacked: str, manifest: Manifest) -> bool:
-    if not AUTO_FIX or not os.getenv("GEMINI_API_KEY"):
+    if not AUTO_FIX or not has_llm():     # CHANGED (Claude fallback): either key
         return False
     # the fix loop reads files relative to the folder it builds in,
     # so only use it when the app builds in its own folder (not from a workspace root)
@@ -191,7 +191,7 @@ def can_auto_fix(unpacked: str, manifest: Manifest) -> bool:
 
 # NEW (script check): the LLM is asked only when auto-fix is on and there is a key
 def can_ask_llm() -> bool:
-    return AUTO_FIX and bool(os.getenv("GEMINI_API_KEY"))
+    return AUTO_FIX and has_llm()     # CHANGED (Claude fallback): either key
 
 
 def approve_code_fix(fix) -> bool:

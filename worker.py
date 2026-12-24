@@ -24,9 +24,9 @@ from vibe_agent.builder.data_import import find_database_export, import_into_lar
 from vibe_agent.builder.database import run_app_migrations, run_laravel_migrations
 from vibe_agent.app_database import app_database, database_evidence, has_own_database_settings, migration_command, runtime_names
 from vibe_agent.builder.routes import publish
-from vibe_agent.connect import add_api_proxy, find_api_variable, find_pair
+from vibe_agent.connect import SKIP_FOLDERS, SOURCE_ENDINGS, add_api_proxy, find_api_variable, find_pair
 from vibe_agent.fixer.propose import apply_approved_fixes, find_early_output, propose_code_fix, to_proposal
-from vibe_agent.generator.planner import detect_framework
+from vibe_agent.generator.planner import detect_framework, is_react_router, is_remix
 from vibe_agent.missing_env import missing_before_build, missing_from_crash, read_env_example, local_address_warnings
 from vibe_agent.missing_env import DATABASE_SETTING_NAMES, database_to_create, has_database, laravel_connection
 from vibe_agent.script_check import looks_like_script   # NEW (script check)
@@ -827,6 +827,49 @@ def plan_connection(unpacked: str, manifests: list[Manifest], env: dict[str, str
     return frontend, backend, variable
 
 
+# NEW (main address): apps that show pages in the browser. The project's own address should open one of these
+PAGE_FRAMEWORKS = {"vite", "next", "static"}
+
+
+def shows_pages(manifest: Manifest) -> bool:
+    # React Router and Remix count even with server rendering, where the framework is "node-server" like a backend
+    return detect_framework(manifest) in PAGE_FRAMEWORKS or is_react_router(manifest) or is_remix(manifest)
+
+
+def mentions_address(unpacked: str, manifest: Manifest, env: dict[str, str], subdomain: str) -> bool:
+    # does the frontend already use the project's own address (where its backend was), in a variable or its code?
+    needle = "//" + subdomain.lower() + "."
+    for value in env.values():
+        if needle in str(value).lower():
+            return True
+    for folder, folders, files in os.walk(os.path.join(unpacked, manifest.folder)):
+        folders[:] = [name for name in folders if name not in SKIP_FOLDERS]
+        for name in files:
+            if not (name.endswith(SOURCE_ENDINGS) or name.startswith(".env")):
+                continue
+            with open(os.path.join(folder, name), errors="replace") as file:
+                if needle in file.read().lower():
+                    return True
+    return False
+
+
+def pick_main(unpacked: str, manifests: list[Manifest], env: dict[str, str], subdomain: str | None, progress: Progress) -> int:
+    # NEW (main address): the app that gets the project's own address. With exactly one frontend, that's the
+    # frontend, so the live link opens the app and not the backend's API. Otherwise the first app, as before
+    frontends = []
+    for position in range(len(manifests)):
+        if shows_pages(manifests[position]):
+            frontends.append(position)
+    if len(manifests) < 2 or len(frontends) != 1 or frontends[0] == 0:
+        return 0
+    frontend = frontends[0]
+    # its code calls the project's own address, so the backend has to stay there or the frontend breaks
+    if subdomain and mentions_address(unpacked, manifests[frontend], env, subdomain):
+        progress.log("Kept your backend on your project's address, because " + manifests[frontend].folder + " uses that address to reach it", "warn")
+        return 0
+    return frontend
+
+
 def give_public_address(service: dict, subdomain: str | None, position: int, main: int, progress: Progress) -> dict:
     # on the server: swaps the app's local address for https://<subdomain>.<our domain>.
     # Returns the service, or a failed result when Caddy didn't take the new address
@@ -877,7 +920,8 @@ def deploy_all_apps(job: dict, path: str, env: dict[str, str], step, progress: P
             return {"success": False, "url": None, "logs": "approved fix failed: " + fix_error, "reason": FIX_FAILED_REASON, "next_steps": FIX_FAILED_STEPS, "services": []}
 
         order = list(range(len(manifests)))
-        main = 0             # the app that gets the project's own address. The others get <subdomain>--<number>
+        # the app that gets the project's own address. The others get <subdomain>--<number>
+        main = pick_main(unpacked, manifests, env, job.get("subdomain"), progress)     # CHANGED: was always 0
         frontend, backend, variable = plan_connection(unpacked, manifests, env, progress)
         if variable is not None:
             order = [backend, frontend]

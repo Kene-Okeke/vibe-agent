@@ -23,3 +23,6 @@ class Manifest(BaseModel):
     role: Literal["frontend", "backend", "fullstack"] | None = None
     start_command: str | None = None
 
+    # NEW (serverless functions): set when this folder can't run as a website here, and why. The worker leaves it out
+    skip_reason: str | None = None
+

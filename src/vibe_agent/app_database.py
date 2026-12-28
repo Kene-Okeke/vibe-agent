@@ -11,7 +11,7 @@ import os
 import re
 
 # frontends run in the browser, so they never talk to a database themselves
-NO_DATABASE_FRAMEWORKS = {"vite", "static"}
+NO_DATABASE_FRAMEWORKS = {"vite", "static", "angular"}   # CHANGED (Angular): files in the browser, no server
 
 # package name -> database. Only drivers: an ORM like Sequelize or SQLAlchemy works with several databases
 NODE_DRIVERS = {

@@ -1,5 +1,6 @@
 import zipfile
 import json
+import re
 from vibe_agent.manifest import Manifest
 
 MAX_FILES= 2000
@@ -193,7 +194,7 @@ def find_one_workspace_root( app: dict, roots: list[str] ) -> str | None:
 NODE_LOCK_FILES = ["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "bun.lock"]
 PYTHON_LOCK_FILES = ["poetry.lock", "uv.lock"]
 PHP_LOCK_FILES = ["composer.lock"]
-def find_lockfile( app: dict, names: list[str])  -> str | None:
+def find_lockfile( app: dict, names: list[str], roots: list[str] | None = None)  -> str | None:
     #  set up from the app's type
     if app["app_type"] == "node":
         lock_files = NODE_LOCK_FILES
@@ -220,15 +221,20 @@ def find_lockfile( app: dict, names: list[str])  -> str | None:
         if folder == app["folder"]:
             return file
 
-    #  a lock file in a folder ABOVE the app? (monorepo root)
+    #  a lock file in a folder ABOVE the app? Only an npm, pnpm or yarn workspace's lock file counts, at the
+    #  workspace root: that app is built from the root, so the lock file is there. Every other app is built from
+    #  its own folder, where a lock file above it isn't, and "npm ci" would stop.
+    #  CHANGED: was any folder above. Seen: an Angular app's package-lock.json given to its bgg-proxy/ folder
+    root = find_one_workspace_root(app, roots or [])
+    if root is None:
+        return None
     for name in names:
         if is_junk_folder(name):
             continue
         file = name.split("/")[-1]
         if file not in lock_files:
             continue
-        folder = name.removesuffix(file)
-        if app["folder"].startswith(folder):
+        if name.removesuffix(file) == root:
             return file
     return None
 
@@ -238,9 +244,9 @@ def find_lockfile( app: dict, names: list[str])  -> str | None:
 # app["app_type"]     # 'node'
 # app["lockfile"]     # 'package-lock.json'
 
-def add_lockfiles(apps: list[dict], names: list[str]):
+def add_lockfiles(apps: list[dict], names: list[str], roots: list[str] | None = None):
     for app in apps:
-        app["lockfile"] = find_lockfile(app,names)
+        app["lockfile"] = find_lockfile(app, names, roots)
     return apps
 
 
@@ -334,7 +340,8 @@ def find_app_files(app: dict, names: list[str] ) -> list[str]:
     return files
 
 EVIDENCE_FILES = ["package.json", "requirements.txt", "pyproject.toml", "index.html", ".nvmrc", ".python-version",
-                  "composer.json", "artisan"]       # artisan = Laravel's command file
+                  "composer.json", "artisan",       # artisan = Laravel's command file
+                  "angular.json"]                   # NEW (Angular): where it builds to
 def is_marker(file: str) -> bool:
     if file in EVIDENCE_FILES or  file in NODE_LOCK_FILES or  file in PYTHON_LOCK_FILES or file in PHP_LOCK_FILES:
         return True
@@ -354,7 +361,8 @@ def find_markers(files: list[str] ) -> list[str]:
     return markers
 
 
-FILES_TO_READ = ["package.json", "requirements.txt", "pyproject.toml", ".nvmrc", ".python-version", "composer.json"]
+FILES_TO_READ = ["package.json", "requirements.txt", "pyproject.toml", ".nvmrc", ".python-version", "composer.json",
+                 "angular.json"]   # NEW (Angular)
 MAX_MARKER_BYTES = 64 * 1024
 
 def should_read(file: str ) -> bool:
@@ -449,6 +457,84 @@ def drop_python_scripts(apps: list[dict], path: str, names: list[str]) -> list[d
     return result
 
 
+# NEW (serverless functions): a Node folder inside another app that is code a cloud service runs once per request
+# (AWS Lambda, Netlify, Vercel or Scaleway functions), not a server that keeps running. Example: an Angular app with
+# a bgg-proxy/ folder whose handler.js only has "export async function handle(event)". Run as a container it can
+# only stop or never answer, so the worker leaves it out and says why, and deploys the rest.
+# Sure only when all of these hold: no start, dev, serve or build script, no framework or server package, no code
+# that starts a server, and some code that exports a function handler
+SERVER_SCRIPTS = ["start", "dev", "serve", "build", "preview"]
+SERVER_PACKAGES = [
+    "next", "vite", "express", "fastify", "@nestjs/core", "koa", "hono", "@hono/node-server", "restify", "hapi",
+    "@hapi/hapi", "polka", "micro", "http-server", "serve", "react", "vue", "svelte", "@angular/core", "nuxt",
+    "astro", "@sveltejs/kit", "@remix-run/dev", "@react-router/dev", "socket.io", "ws", "elysia",
+]
+CODE_FILE_ENDINGS = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
+MAX_CODE_FILES_READ = 50
+MAX_CODE_BYTES = 256 * 1024
+STARTS_SERVER = re.compile(r"\.listen\s*\(|createServer\s*\(|\bBun\.serve\s*\(|\bDeno\.serve\s*\(|\bserve\s*\(\s*\{")
+EXPORTS_HANDLER = re.compile(
+    r"export\s+(?:default\s+)?(?:async\s+)?function\s*\w*\s*\(\s*(?:event|req|request|ctx|context)\b"
+    r"|export\s+(?:const|let)\s+handler\s*="
+    r"|exports\.handler\s*="
+    r"|module\.exports\s*=\s*\{[^}]*\bhandler\b"
+)
+FUNCTION_REASON = ("{folder} is a serverless function (code a cloud service runs for each request), not a server "
+                   "that keeps running, so we left it out and deployed the rest. To host it here, turn it into a "
+                   "small server that listens on a port.")
+
+
+def is_test_file(name: str) -> bool:
+    file = name.split("/")[-1]
+    return ".test." in file or ".spec." in file or "/test/" in "/" + name or "/tests/" in "/" + name
+
+
+def is_node_function(app: dict, path: str, names: list[str]) -> bool:
+    with zipfile.ZipFile(path) as zip_file:
+        try:
+            data = json.loads(zip_file.read(app["folder"] + "package.json").decode())
+        except (KeyError, ValueError):
+            return False
+        if not isinstance(data, dict):
+            return False
+        scripts = data.get("scripts") or {}
+        if any(name in scripts for name in SERVER_SCRIPTS):
+            return False
+        dependencies = (data.get("dependencies") or {}) | (data.get("devDependencies") or {})
+        if any(name in dependencies for name in SERVER_PACKAGES):
+            return False
+        exports_handler = False
+        read = 0
+        for name in names:
+            if not name.startswith(app["folder"]) or is_junk_folder(name) or not name.endswith(CODE_FILE_ENDINGS):
+                continue
+            if is_test_file(name.removeprefix(app["folder"])):
+                continue
+            read += 1
+            if read > MAX_CODE_FILES_READ:
+                return False                  # a big folder: too much to be sure about
+            info = zip_file.getinfo(name)
+            if info.file_size > MAX_CODE_BYTES:
+                return False
+            text = zip_file.read(name).decode(errors="replace")
+            if STARTS_SERVER.search(text):
+                return False
+            if EXPORTS_HANDLER.search(text):
+                exports_handler = True
+        return exports_handler
+
+
+def mark_node_functions(apps: list[dict], path: str, names: list[str]) -> list[dict]:
+    for app in apps:
+        inside_another = False
+        for other in apps:
+            if other["folder"] != app["folder"] and app["folder"].startswith(other["folder"]):
+                inside_another = True
+        if app["app_type"] == "node" and inside_another and is_node_function(app, path, names):
+            app["skip_reason"] = FUNCTION_REASON.format(folder=app["folder"])
+    return apps
+
+
 def build_manifest( app: dict, path: str, names: list[str] ) -> Manifest:
 
     files = find_app_files(app, names)
@@ -462,7 +548,8 @@ def build_manifest( app: dict, path: str, names: list[str] ) -> Manifest:
         lockfile=app['lockfile'],
         workspace_root=app['workspace_root'],
         shared_packages = app['local_packages'],
-        app_type=app['app_type']
+        app_type=app['app_type'],
+        skip_reason=app.get('skip_reason'),
     )
 
 
@@ -474,8 +561,9 @@ def inspect( path: str ) -> list[Manifest]:
     libraries = find_libraries(packages)
     apps = find_apps(names, roots + libraries)
     apps = drop_python_scripts(apps, path, names)   # NEW (research scripts)
-    apps = add_lockfiles(apps, names)
+    apps = add_lockfiles(apps, names, roots)
     apps = add_monorepo_info(apps, roots, packages)
+    apps = mark_node_functions(apps, path, names)   # NEW (serverless functions)
 
     manifests = []
     for app in apps:

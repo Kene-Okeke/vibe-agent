@@ -77,7 +77,7 @@ FLASK_MODULES = {
 }
 
 # words that mean "development mode": never used in production
-DEV_WORDS = ["nodemon", "--watch", "--reload", "next dev"]
+DEV_WORDS = ["nodemon", "--watch", "--reload", "next dev", "ng serve"]   # CHANGED (Angular): its "start" script
 
 NODE_ENTRY_FILES = ["server.js", "index.js", "app.js", "src/server.js", "src/index.js"]
 
@@ -88,6 +88,7 @@ PORT_BY_FRAMEWORK = {
     "node-server": 3000,   # common Express default
     "fastapi": 8000,       # must match --port 8000 in the uvicorn command
     "vite": 80,            # Caddy serves the built files on port 80
+    "angular": 80,         # NEW (Angular): same, Caddy
     "static": 80,          # same: Caddy
     "flask": 5000,         
     "laravel": 8080,       # FrankenPHP listens on 8080
@@ -213,6 +214,80 @@ def react_router_build_dir(manifest: Manifest) -> str:
     return "build"
 
 
+# NEW (Angular): it builds with its own CLI (ng build) into a folder angular.json names, and is not caught by any
+# package above (it has no vite or express). Without this the LLM guessed "static" and the live link showed
+# Caddy's "Caddy works!" page: the source code was served, and there is no index.html at the top of an Angular app
+ANGULAR_APPLICATION_BUILDERS = ["@angular-devkit/build-angular:application", "@angular/build:application"]
+
+
+def is_angular(manifest: Manifest) -> bool:
+    package_json = read_package_json(manifest)
+    dependencies = package_json.get("dependencies", {}) | package_json.get("devDependencies", {})
+    return "@angular/core" in dependencies and "angular.json" in manifest.files
+
+
+def angular_build_target(manifest: Manifest) -> tuple[str, dict]:
+    # (project name, its "build" target) for the app angular.json builds: defaultProject, else the first
+    # application. ("", {}) when angular.json is missing or unreadable
+    try:
+        config = json.loads(manifest.marker_files.get("angular.json") or "{}")
+    except json.JSONDecodeError:
+        return "", {}
+    projects = config.get("projects") if isinstance(config, dict) else None
+    if not isinstance(projects, dict) or not projects:
+        return "", {}
+    names = [name for name, project in projects.items()
+             if isinstance(project, dict) and project.get("projectType", "application") == "application"]
+    if not names:
+        return "", {}
+    name = config.get("defaultProject") if config.get("defaultProject") in names else names[0]
+    targets = projects[name].get("architect") or projects[name].get("targets") or {}
+    build = targets.get("build") if isinstance(targets, dict) else None
+    return name, build if isinstance(build, dict) else {}
+
+
+def clean_folder(path: str) -> str | None:
+    # "./dist/app/" -> "dist/app"; None for anything that leaves the app's folder
+    path = path.strip().removeprefix("./").rstrip("/")
+    if not path or path.startswith("/") or ".." in path.split("/"):
+        return None
+    return path
+
+
+def angular_output(manifest: Manifest) -> tuple[str, str | None] | None:
+    # (folder with the files for the browser, folder with the server or None), from the app's folder.
+    # The newer "application" builder (Angular 17+) puts them in <outputPath>/browser and <outputPath>/server;
+    # the older "browser" builder writes the site straight into outputPath. The default is dist/<project name>
+    name, build = angular_build_target(manifest)
+    if not name:
+        return None
+    builder = build.get("builder", "")
+    options = build.get("options") or {}
+    output = options.get("outputPath")
+    browser, server = "browser", "server"
+    if isinstance(output, dict):
+        base = output.get("base") or f"dist/{name}"
+        browser = output.get("browser", "browser")
+        server = output.get("server", "server")
+    else:
+        base = output if isinstance(output, str) and output else f"dist/{name}"
+        if builder not in ANGULAR_APPLICATION_BUILDERS:
+            browser = ""          # the older builder: the site is outputPath itself
+    base = clean_folder(base)
+    if base is None:
+        return None
+    site = f"{base}/{browser}" if browser else base
+    # server rendering: only the application builder, with ssr on and not "only make static pages"
+    runs_server = (builder in ANGULAR_APPLICATION_BUILDERS and options.get("ssr")
+                   and options.get("outputMode") != "static")
+    return clean_folder(site), (f"{base}/{server}/server.mjs" if runs_server else None)
+
+
+def angular_server_file(manifest: Manifest) -> str | None:
+    output = angular_output(manifest)
+    return output[1] if output else None
+
+
 # NEW (plain Node): the file a command like "node server.js" or "node --enable-source-maps dist/index.js" runs
 def node_file_in(command: str) -> str | None:
     words = command.split()
@@ -255,6 +330,14 @@ def detect_framework(manifest: Manifest) -> str | None:
         dependencies = package_json.get("dependencies", {})| package_json.get("devDependencies",{}) 
             # | means join dependecies and devDependencies 
         
+        # NEW (Angular): before the packages below. With server rendering it runs as a Node server.
+        # Only when angular.json says where it builds to; otherwise the LLM fallback decides
+        output = angular_output(manifest) if is_angular(manifest) else None
+        if output and output[0]:
+            if output[1]:
+                return "node-server"
+            return "angular"
+
         # React Router before Vite: its apps have vite too. SPA mode is static files like a Vite site;
         # with server rendering it runs as a Node server
         if is_react_router(manifest):
@@ -328,6 +411,8 @@ def detect_build_command(manifest: Manifest, framework: str, package_manager: st
 
     scripts = read_package_json(manifest).get("scripts", {})
     app_path = workspace_app_path(manifest)
+    # the tool that builds it when there's no build script. NEW (Angular): ng, also with server rendering
+    tool = "ng" if is_angular(manifest) else framework if framework in ["next", "vite"] else None
 
     # monorepo app: build THIS workspace, while standing at the workspace root
     if app_path is not None:
@@ -335,16 +420,16 @@ def detect_build_command(manifest: Manifest, framework: str, package_manager: st
             return UNKNOWN          # v1: only npm workspaces; the LLM fallback can try the rest
         if "build" in scripts:
             return f"npm run build -w {app_path}"
-        if framework in ["next", "vite"]:
-            return f"npm exec -w {app_path} -- {framework} build"
+        if tool:
+            return f"npm exec -w {app_path} -- {tool} build"
         return None
 
     # normal app (unchanged from before)
     if "build" in scripts:
         return f"{RUN_SCRIPT.get(package_manager, 'npm run')} build"
 
-    if framework in ["next", "vite"]:
-        return f"{EXEC_TOOL.get(package_manager, 'npx')} {framework} build"
+    if tool:
+        return f"{EXEC_TOOL.get(package_manager, 'npx')} {tool} build"
 
     return None
 # this check is for the llm , start command is something that could be wrong and we have to check 
@@ -369,6 +454,11 @@ def check_llm_answers(manifest: Manifest, llm_answers: dict, unknowns: list[str]
         if name not in llm_answers:
             raise ValueError(f"LLM didn't answer: {name}")
         checked[name] = llm_answers[name]
+
+    # NEW (Angular): "static" serves the folder as it is, so with no index.html at its top the live link shows the
+    # web server's own placeholder page. Seen when the LLM called an Angular app static. A clear failure is better
+    if checked.get("framework") == "static" and "index.html" not in manifest.files:
+        raise ValueError("LLM said static, but there's no index.html to serve")
 
     # 2. if the LLM gave a start command, it must be production-safe and real
     start_command = checked.get("start_command")
@@ -405,7 +495,7 @@ def detect_start_command(manifest: Manifest, framework: str, package_manager: st
     if framework == UNKNOWN:
         return UNKNOWN
 
-    if framework in ["vite", "static"]:
+    if framework in ["vite", "static", "angular"]:
         return None
 
     scripts = read_package_json(manifest).get("scripts", {})
@@ -437,6 +527,11 @@ def detect_start_command(manifest: Manifest, framework: str, package_manager: st
         return UNKNOWN
 
     if framework == "node-server":
+        # NEW (Angular with server rendering): the server ng build makes. Its "start" script is ng serve, for development
+        server = angular_server_file(manifest) if is_angular(manifest) else None
+        if server:
+            return f"node {server}"
+
         if "start" in scripts and not is_dev_command(scripts["start"]):
             return f"{RUN_SCRIPT.get(package_manager, 'npm run')} start"
 
@@ -469,6 +564,12 @@ def detect_port(framework: str) -> int | str:
 def detect_output_dir(manifest: Manifest, framework: str) -> str | None:
     if framework == "static":
         return "."
+
+    # NEW (Angular): from angular.json
+    if framework == "angular":
+        output = angular_output(manifest)      # never None here: detect_framework checked it
+        app_path = workspace_app_path(manifest)
+        return f"{app_path}/{output[0]}" if app_path is not None else output[0]
 
     if framework != "vite":
         return None

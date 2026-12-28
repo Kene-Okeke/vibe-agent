@@ -26,7 +26,7 @@ from vibe_agent.app_database import app_database, database_evidence, has_own_dat
 from vibe_agent.builder.routes import publish
 from vibe_agent.connect import SKIP_FOLDERS, SOURCE_ENDINGS, add_api_proxy, find_api_variable, find_pair
 from vibe_agent.fixer.propose import apply_approved_fixes, find_early_output, propose_code_fix, to_proposal
-from vibe_agent.generator.planner import detect_framework, is_react_router, is_remix
+from vibe_agent.generator.planner import detect_framework, is_angular, is_react_router, is_remix
 from vibe_agent.missing_env import missing_before_build, missing_from_crash, read_env_example, local_address_warnings
 from vibe_agent.missing_env import DATABASE_SETTING_NAMES, database_to_create, has_database, laravel_connection
 from vibe_agent.script_check import looks_like_script   # NEW (script check)
@@ -828,12 +828,14 @@ def plan_connection(unpacked: str, manifests: list[Manifest], env: dict[str, str
 
 
 # NEW (main address): apps that show pages in the browser. The project's own address should open one of these
-PAGE_FRAMEWORKS = {"vite", "next", "static"}
+PAGE_FRAMEWORKS = {"vite", "next", "static", "angular"}   # CHANGED (Angular)
 
 
 def shows_pages(manifest: Manifest) -> bool:
     # React Router and Remix count even with server rendering, where the framework is "node-server" like a backend
-    return detect_framework(manifest) in PAGE_FRAMEWORKS or is_react_router(manifest) or is_remix(manifest)
+    # NEW (Angular): with server rendering it's "node-server" too
+    return (detect_framework(manifest) in PAGE_FRAMEWORKS or is_react_router(manifest) or is_remix(manifest)
+            or is_angular(manifest))
 
 
 def mentions_address(unpacked: str, manifest: Manifest, env: dict[str, str], subdomain: str) -> bool:
@@ -910,6 +912,17 @@ def deploy_all_apps(job: dict, path: str, env: dict[str, str], step, progress: P
         return {"success": False, "url": None, "logs": "inspect found no apps", "reason": NO_APP_REASON, "next_steps": NO_APP_STEPS, "services": []}
     for manifest in manifests:
         progress.log("Found " + (manifest.folder or "an app") + " (" + str(manifest.app_type) + ")")
+    # NEW (serverless functions): folders that can't run as a website here are left out before anything is built,
+    # so they never fail the deployment. If nothing else is left, say so plainly
+    left_out = [manifest for manifest in manifests if manifest.skip_reason]
+    manifests = [manifest for manifest in manifests if not manifest.skip_reason]
+    for manifest in left_out:
+        print("   left out:", manifest.folder, manifest.skip_reason)
+        progress.log("Skipped " + manifest.folder + ": " + manifest.skip_reason, "warn")
+    if not manifests:
+        reason = left_out[0].skip_reason + " We host websites and APIs that keep running."
+        return {"success": False, "url": None, "logs": "only serverless functions: " + ", ".join(manifest.folder for manifest in left_out),
+                "reason": reason, "next_steps": ONLY_SCRIPTS_STEPS, "services": []}
 
     results = {}         # position in the ZIP -> result. A backend can be deployed before its frontend
     unpacked = unpack_upload(path)

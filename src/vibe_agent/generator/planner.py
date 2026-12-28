@@ -246,8 +246,22 @@ def angular_build_target(manifest: Manifest) -> tuple[str, dict]:
     return name, build if isinstance(build, dict) else {}
 
 
+SAFE_VERSION = re.compile(r"[A-Za-z0-9._/-]{1,40}")
+
+
+def safe_version(pinned: str, default: str) -> str:
+    # a runtime version is pasted into "FROM <image>:{version}-...". Keep it to version-ish characters so a
+    # crafted .nvmrc / .python-version can't break onto a new Dockerfile line; fall back to the default otherwise
+    version = pinned.strip().removeprefix("v")
+    return version if SAFE_VERSION.fullmatch(version) else default
+
+
 def clean_folder(path: str) -> str | None:
     # "./dist/app/" -> "dist/app"; None for anything that leaves the app's folder
+    # SECURITY: reject a newline too. output_dir is pasted into "COPY --from=build /app/{output_dir} ...", so an
+    # interior newline could add a second COPY line (e.g. from another tenant's image). A real folder never has one
+    if "\n" in path or "\r" in path:
+        return None
     path = path.strip().removeprefix("./").rstrip("/")
     if not path or path.startswith("/") or ".." in path.split("/"):
         return None
@@ -591,9 +605,11 @@ def detect_output_dir(manifest: Manifest, framework: str) -> str | None:
 
     # monorepo app: the output sits INSIDE the app's folder
     app_path = workspace_app_path(manifest)
-    if app_path is not None:
-        return f"{app_path}/{out}"
-    return out
+    full = f"{app_path}/{out}" if app_path is not None else out
+    # SECURITY: outDir comes from the project's own vite.config; the regex that read it can capture a newline,
+    # which would inject a second line into "COPY --from=build /app/{output_dir} ...". clean_folder rejects a
+    # newline (and anything that leaves the app folder); fall back to the normal Vite output when it does
+    return clean_folder(full) or "dist"
 
 
 
@@ -614,13 +630,13 @@ def detect_runtime_version(manifest: Manifest, framework: str, package_manager: 
     if framework in ["fastapi", "flask"]:
         pinned = manifest.marker_files.get(".python-version")
         if pinned:
-            return pinned.strip()
+            return safe_version(pinned, DEFAULT_RUNTIME["python"])
         return DEFAULT_RUNTIME["python"]
 
     # everything else runs on Node: .nvmrc if present, otherwise the default
     pinned = manifest.marker_files.get(".nvmrc")
     if pinned:
-        return pinned.strip().removeprefix("v")
+        return safe_version(pinned, DEFAULT_RUNTIME["node"])
     return DEFAULT_RUNTIME["node"]
 
 

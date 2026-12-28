@@ -34,8 +34,26 @@ def write_build_files( build_folder: str, dockerfile: str,dockerignore:str) -> N
         file.write(dockerignore) 
 
 
-def build_image(build_folder: str, tag: str, build_args: dict[str, str], timeout_seconds: int, on_line=None ) -> dict: 
-    command = ["docker", "build", "--progress=plain", "-t", tag] + build_arg_flags(build_args) + ["."]
+# NEW (security): limits for the BUILD step, so a hostile uploaded project can't exhaust the host while its image
+# is being built (the deployed container already gets limit_flags()). Change these in vibe-agent/.env;
+# BUILD_LIMITS=off turns them off if a legitimate build genuinely needs more. Note: this BuildKit honors --memory
+# and --ulimit but NOT --cpu-* , so a build-time CPU cap and egress filtering for the build network are set on the
+# server (buildkitd / firewall), not here.
+BUILD_MEMORY = os.environ.get("BUILD_MEMORY", "2g")      # builds (webpack/vite/next) need more than the runtime
+BUILD_PROCS = os.environ.get("BUILD_PROCS", "1024")      # caps process forks during the build (stops fork bombs)
+BUILD_FILES = os.environ.get("BUILD_FILES", "4096")      # caps open file descriptors during the build
+
+
+def build_limit_flags() -> list[str]:
+    if os.environ.get("BUILD_LIMITS", "on").lower() == "off":
+        return []
+    return ["--memory", BUILD_MEMORY, "--memory-swap", BUILD_MEMORY,
+            "--ulimit", "nproc=" + BUILD_PROCS + ":" + BUILD_PROCS,
+            "--ulimit", "nofile=" + BUILD_FILES + ":" + BUILD_FILES]
+
+
+def build_image(build_folder: str, tag: str, build_args: dict[str, str], timeout_seconds: int, on_line=None ) -> dict:
+    command = ["docker", "build", "--progress=plain"] + build_limit_flags() + ["-t", tag] + build_arg_flags(build_args) + ["."]
     if on_line is not None:
         return build_image_streaming(command, build_folder, timeout_seconds, on_line)
     

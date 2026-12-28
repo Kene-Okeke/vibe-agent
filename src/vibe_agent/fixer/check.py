@@ -37,6 +37,10 @@ def check_fix(fix: FixSuggestion, files:list[str], file_contents: dict[str, str]
         if count != 1:
             raise ValueError(f"'find' text appears {count} times in {edit.file} (must be exactly 1)")
 
-    for field in fix.plan_changes:
+    for field, value in fix.plan_changes.items():
         if field not in PLAN_FIELDS:
             raise ValueError (f"Fix tries to change an unknown or protected plan field: {field}")
+        # a plan value becomes Dockerfile text, so a newline here would inject an instruction. Reject it early
+        # with a clear message; BuildPlan's own validators are the backstop when the plan is rebuilt
+        if isinstance(value, str) and ("\n" in value or "\r" in value):
+            raise ValueError(f"Fix sets an unsafe {field} (contains a newline)")

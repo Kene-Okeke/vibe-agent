@@ -18,4 +18,4 @@ for label, names in samples.items():
     print(label, "->", add_lockfiles(find_apps(names), names))
 
 names = ["m/package.json", "m/pnpm-lock.yaml", "m/apps/web/package.json", "m/apps/api/requirements.txt"]
-print("monorepo ->", add_lockfiles(find_apps(names, ["m/"]), names))
+print("monorepo ->", add_lockfiles(find_apps(names, ["m/"]), names, ["m/"]))   # CHANGED: a lock file above only counts at a workspace root

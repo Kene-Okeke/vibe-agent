@@ -59,10 +59,12 @@ def write_caddyfile_line(lines: list[str]) -> str:
 
 def render_vite(plan: BuildPlan) -> str:
     # stage 1 builds with Node; stage 2 ships only the built files with Caddy
+    # NEW (Angular): built the same way. Its CLI would otherwise ask whether to share usage data
+    quiet_line = "ENV NG_CLI_ANALYTICS=false\n" if plan.framework == "angular" else ""
     return f"""FROM {node_base_image(plan)} AS build
 WORKDIR /app
 COPY . .
-{node_setup_line(plan)}RUN {plan.install_command}
+{quiet_line}{node_setup_line(plan)}RUN {plan.install_command}
 RUN {plan.build_command}
 
 FROM caddy:2-alpine
@@ -208,6 +210,7 @@ LARAVEL_DOCKERIGNORE = [
 RENDERERS = {
     "static": render_static,
     "vite": render_vite,
+    "angular": render_vite,     # NEW (Angular): built with Node, served by Caddy like a Vite site
     "next": render_node,
     "node-server": render_node,
     "fastapi": render_fastapi,

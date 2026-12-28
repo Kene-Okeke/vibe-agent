@@ -670,6 +670,8 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
     run_options = {}
     if network_name is not None:
         run_options["network_name"] = network_name
+        if project_id is not None:
+            run_options["project_network"] = f"vibe-project-{project_id}"   # NEW (security): this project's own network
 
     step("Building your app")
     progress.set_stage("build")

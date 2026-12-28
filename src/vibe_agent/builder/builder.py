@@ -156,24 +156,52 @@ def finish_one_request(url: str) -> None:
     time.sleep(1)           # docker needs a moment to collect the log
 
 
-# connected apps share this network, so a frontend can reach its backend by name
+# connected apps share a network, so a frontend can reach its backend by name.
+# CHANGED (security): one network per project, so one user's apps can never reach another user's apps.
+# APPS_NETWORK is only the fallback when no project network is given (old callers)
 APPS_NETWORK = "vibe-apps"
 
 
-def make_apps_network() -> None:
+def make_apps_network(name: str = APPS_NETWORK) -> None:
     # fails harmlessly when it already exists. if it's really missing, docker run says so
-    subprocess.run(["docker", "network", "create", APPS_NETWORK], capture_output=True, text=True)
+    subprocess.run(["docker", "network", "create", name], capture_output=True, text=True)
+
+
+# NEW (security): limits for every user app, so one app can't slow down or crash the others.
+# Each can be changed in vibe-agent/.env; APP_LIMITS=off turns them all off
+APP_MEMORY = os.environ.get("APP_MEMORY", "512m")        # most apps use about 150 MB
+APP_CPUS = os.environ.get("APP_CPUS", "1")
+APP_PIDS = os.environ.get("APP_PIDS", "256")            # stops runaway process forks
+APP_LOG_SIZE = os.environ.get("APP_LOG_SIZE", "10m")    # logs can't fill the disk
+# Linux powers web apps never need (raw network packets, device files, chroot...).
+# The ones apps do use (binding port 80, switching user, owning files) are kept
+DROPPED_POWERS = ["NET_RAW", "MKNOD", "SYS_CHROOT", "SETFCAP", "SETPCAP", "AUDIT_WRITE"]
+
+
+def limit_flags() -> list[str]:
+    if os.environ.get("APP_LIMITS", "on").lower() == "off":
+        return []
+    flags = ["--memory", APP_MEMORY, "--memory-swap", APP_MEMORY, "--cpus", APP_CPUS, "--pids-limit", APP_PIDS,
+             "--security-opt", "no-new-privileges",
+             "--log-opt", "max-size=" + APP_LOG_SIZE, "--log-opt", "max-file=3"]
+    for power in DROPPED_POWERS:
+        flags += ["--cap-drop", power]
+    return flags
 
 
 # starts the container and waits until the app answers.
 # network_name: joins the apps network, where other apps can reach it by this name
 # "timed_out": True means it kept running but never answered (so it didn't crash)
-def run ( tag:  str, port: int, runtime_env: dict[str, str], timeout_seconds: int = START_TIMEOUT_SECONDS, network_name: str | None = None ) -> dict:
+# CHANGED (security): project_network is that project's own network; the app joins it only when it is connected
+def run ( tag:  str, port: int, runtime_env: dict[str, str], timeout_seconds: int = START_TIMEOUT_SECONDS, network_name: str | None = None,
+          project_network: str | None = None ) -> dict:
     network_flags = []
     if network_name is not None:
-        make_apps_network()
-        network_flags = ["--network", APPS_NETWORK, "--network-alias", network_name]
-    command = ["docker", "run", "-d", "--pull", "never", "-p", "127.0.0.1::" + str(port)] + network_flags + env_flags(runtime_env) + [tag]
+        network = project_network or APPS_NETWORK
+        make_apps_network(network)
+        network_flags = ["--network", network, "--network-alias", network_name]
+    command = (["docker", "run", "-d", "--pull", "never", "-p", "127.0.0.1::" + str(port)] + network_flags + limit_flags()
+               + env_flags(runtime_env) + [tag])
 
     result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode != 0:

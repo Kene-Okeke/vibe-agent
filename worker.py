@@ -426,6 +426,8 @@ def finish(worker_id: str, job_id: int, outcome: dict) -> None:
         "missing_env": outcome.get("missing_env", []),
         "next_steps": outcome.get("next_steps", []),
         "proposed_fix": outcome.get("proposed_fix"),
+        "ai_fixed": outcome.get("ai_fixed", False),                           # NEW (credits): the AI's fix made it work
+        "ai_fix_needs_credits": outcome.get("ai_fix_needs_credits", False),   # NEW (credits): the AI wasn't asked
         "services": [],
     }
     for service in outcome["services"]:
@@ -583,7 +585,9 @@ def import_data_export(container_id: str, env: dict[str, str], progress: Progres
 
 # the app is running: do its pages work? None = yes, as far as we can tell.
 # otherwise the failed result, with a code change to ask the user about when the LLM finds one
-def check_pages(unpacked: str, manifest: Manifest, plan, run_result: dict, env: dict[str, str], step, progress: Progress) -> dict | None:
+# NEW (credits): ai_fix_allowed is False when the account can't pay for an AI fix
+def check_pages(unpacked: str, manifest: Manifest, plan, run_result: dict, env: dict[str, str], step, progress: Progress,
+                ai_fix_allowed: bool = True) -> dict | None:
     if plan.framework != "laravel":
         return None
     finish_one_request(run_result["url"])
@@ -600,7 +604,8 @@ def check_pages(unpacked: str, manifest: Manifest, plan, run_result: dict, env: 
     progress.log(error, "error")
 
     proposal = None
-    if can_auto_fix(unpacked, manifest):
+    could_fix = can_auto_fix(unpacked, manifest)
+    if could_fix and ai_fix_allowed:
         step("Looking for a fix")
         progress.log("Looking for a fix to suggest", "warn")
         progress.flush()
@@ -609,14 +614,18 @@ def check_pages(unpacked: str, manifest: Manifest, plan, run_result: dict, env: 
     result = {"folder": manifest.folder, "success": False, "url": None, "logs": logs, "reason": reason, "proposed_fix": proposal}
     if proposal is None:
         result["next_steps"] = short_steps(["Remove anything before <?php in " + file, "Upload the fixed ZIP"])
+    if could_fix and not ai_fix_allowed:
+        result["ai_fix_needs_credits"] = True
     return result
 
 
 # CHANGED (managed databases): also takes project_id, to ask for the project's secrets and database
 # connect (frontends): {"variable", "upstream"}, the backend to send /api to
 # network_name: the name other apps can reach this one by
+# ai_fix_allowed: NEW (credits), False when the account can't pay for an AI fix. Then the AI isn't asked, and
+# the result says so ("ai_fix_needs_credits"), so the user can add credits and we build it again with the AI
 def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, str], step, progress: Progress, project_id: int | None = None,
-                   connect: dict | None = None, network_name: str | None = None) -> dict:
+                   connect: dict | None = None, network_name: str | None = None, ai_fix_allowed: bool = True) -> dict:
     # CHANGED (managed databases): app_folder moved up here, because generate() needs it now
     app_folder = os.path.join(unpacked, manifest.folder or "")
     plan = generate(manifest, app_folder)
@@ -678,6 +687,7 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
     progress.log("Building " + (manifest.folder or "your app"))
     result = build(unpacked, manifest, dockerfile, plan["dockerignore"], tag, build_args, on_line=progress.log)
     port = plan["port"]
+    ai_fixed = False      # NEW (credits)
     if not result["ok"]:
         print("   build failed:", last_line(result["logs"]))
         # NEW (download errors): nothing in the app to fix, so don't spend minutes asking the LLM
@@ -687,6 +697,11 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
         if not can_auto_fix(unpacked, manifest):
             reason, next_steps = explain(result["logs"])
             return {"folder": manifest.folder, "success": False, "url": None, "logs": result["logs"], "reason": reason, "next_steps": next_steps}
+        if not ai_fix_allowed:      # NEW (credits)
+            progress.log("The AI could try to fix this, but that needs more credits than you have.", "warn")
+            reason, next_steps = explain(result["logs"])
+            return {"folder": manifest.folder, "success": False, "url": None, "logs": result["logs"], "reason": reason, "next_steps": next_steps,
+                    "ai_fix_needs_credits": True}
 
         step("Fixing a problem with your app")
         progress.log("The build failed. Trying an automatic fix.", "warn")
@@ -713,6 +728,7 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
             return {"folder": manifest.folder, "success": False, "url": None, "logs": logs, "reason": reason, "next_steps": next_steps, "proposed_fix": proposal}
         print("   auto-fix worked after", fixed["attempts"], "attempt(s)")
         progress.log("Automatic fix worked.", "success")
+        ai_fixed = True
         port = fixed["plan"].port
         result = {"ok": True, "logs": result["logs"] + "\n== auto-fix worked after " + str(fixed["attempts"]) + " attempt(s) ==\n"}
 
@@ -754,7 +770,7 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
         return {"folder": manifest.folder, "success": False, "url": None, "logs": logs, "reason": reason, "next_steps": next_steps}
 
     # before the database stage, so a broken app never changes the user's database
-    broken = check_pages(unpacked, manifest, plan["plan"], run_result, env, step, progress)
+    broken = check_pages(unpacked, manifest, plan["plan"], run_result, env, step, progress, ai_fix_allowed)
     if broken is not None:
         broken["logs"] = result["logs"] + "\n== app output ==\n" + broken["logs"]
         return broken
@@ -782,7 +798,8 @@ def deploy_one_app(unpacked: str, manifest: Manifest, tag: str, env: dict[str, s
         result["logs"] = result["logs"] + "\n== migrations ==\n" + database_result["logs"]
 
     print("   live at", run_result["url"])
-    return {"folder": manifest.folder, "success": True, "url": run_result["url"], "logs": result["logs"], "container_id": run_result["container_id"], "port": port}
+    return {"folder": manifest.folder, "success": True, "url": run_result["url"], "logs": result["logs"], "container_id": run_result["container_id"], "port": port,
+            "ai_fixed": ai_fixed}
 
 
 def deploy_job(job: dict, worker_id: str) -> dict:
@@ -960,7 +977,8 @@ def deploy_all_apps(job: dict, path: str, env: dict[str, str], step, progress: P
                     "network_name": tag + "-" + secrets.token_hex(4),
                     "connect": {"variable": variable, "upstream": backend_name + ":" + str(results[backend]["port"])},
                 }
-            service = deploy_one_app(unpacked, manifest, tag, env, step, progress, job.get("project_id"), **options)
+            service = deploy_one_app(unpacked, manifest, tag, env, step, progress, job.get("project_id"),
+                                     ai_fix_allowed=job.get("ai_fix_allowed", True), **options)
             if service.get("skipped"):      # NEW (script check): not a web app, so it doesn't count as a failure
                 progress.log("Skipped " + (manifest.folder or "this folder") + ": " + service["reason"], "warn")
                 results[position] = service
@@ -991,10 +1009,12 @@ def deploy_all_apps(job: dict, path: str, env: dict[str, str], step, progress: P
     missing_env = []
     next_steps = []
     proposed_fix = None
+    needs_credits = False      # NEW (credits): an app that failed could get an AI fix, but the account can't pay for it
     main_url = results.get(main, {}).get("url") if results.get(main, {}).get("success") else None
     for service in services:
         if not service["success"]:
             success = False
+            needs_credits = needs_credits or service.get("ai_fix_needs_credits", False)
             if reason is None:
                 reason = service.get("reason")   # the first app that failed explains it
                 missing_env = service.get("missing_env", [])
@@ -1005,7 +1025,8 @@ def deploy_all_apps(job: dict, path: str, env: dict[str, str], step, progress: P
         logs = logs + "== " + service["folder"] + " ==\n" + service["logs"] + "\n"
     if success:
         step("Live")
-    return {"success": success, "url": url, "logs": logs, "reason": reason, "services": services, "missing_env": missing_env, "next_steps": next_steps, "proposed_fix": proposed_fix}
+    return {"success": success, "url": url, "logs": logs, "reason": reason, "services": services, "missing_env": missing_env, "next_steps": next_steps, "proposed_fix": proposed_fix,
+            "ai_fixed": success and any(service.get("ai_fixed") for service in services), "ai_fix_needs_credits": needs_credits}
 
 
 def main() -> None:

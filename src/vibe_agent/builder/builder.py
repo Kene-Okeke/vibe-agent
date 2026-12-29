@@ -34,22 +34,20 @@ def write_build_files( build_folder: str, dockerfile: str,dockerignore:str) -> N
         file.write(dockerignore) 
 
 
-# NEW (security): limits for the BUILD step, so a hostile uploaded project can't exhaust the host while its image
-# is being built (the deployed container already gets limit_flags()). Change these in vibe-agent/.env;
-# BUILD_LIMITS=off turns them off if a legitimate build genuinely needs more. Note: this BuildKit honors --memory
-# and --ulimit but NOT --cpu-* , so a build-time CPU cap and egress filtering for the build network are set on the
-# server (buildkitd / firewall), not here.
-BUILD_MEMORY = os.environ.get("BUILD_MEMORY", "2g")      # builds (webpack/vite/next) need more than the runtime
-BUILD_PROCS = os.environ.get("BUILD_PROCS", "1024")      # caps process forks during the build (stops fork bombs)
-BUILD_FILES = os.environ.get("BUILD_FILES", "4096")      # caps open file descriptors during the build
+# limits for the BUILD step, so one project's build can't take the whole server while its image is being made
+# (running apps have their own limits, see limit_flags). Change these in vibe-agent/.env; BUILD_LIMITS=off turns
+# them off. There is no process limit: builds run as root, and Linux ignores "--ulimit nproc" for root.
+# The memory limit is what stops a build that keeps starting processes
+BUILD_MEMORY = os.environ.get("BUILD_MEMORY", "4g")      # big Next.js and Vite builds need 2 GB or more
+BUILD_CPUS = os.environ.get("BUILD_CPUS", "2")
+CPU_PERIOD = 100000      # docker build has no --cpus; the same limit is a quota per period, in microseconds
 
 
 def build_limit_flags() -> list[str]:
     if os.environ.get("BUILD_LIMITS", "on").lower() == "off":
         return []
     return ["--memory", BUILD_MEMORY, "--memory-swap", BUILD_MEMORY,
-            "--ulimit", "nproc=" + BUILD_PROCS + ":" + BUILD_PROCS,
-            "--ulimit", "nofile=" + BUILD_FILES + ":" + BUILD_FILES]
+            "--cpu-period", str(CPU_PERIOD), "--cpu-quota", str(int(float(BUILD_CPUS) * CPU_PERIOD))]
 
 
 def build_image(build_folder: str, tag: str, build_args: dict[str, str], timeout_seconds: int, on_line=None ) -> dict:
